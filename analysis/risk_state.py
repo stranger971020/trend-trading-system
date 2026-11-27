@@ -4,10 +4,13 @@
   - 市场脆弱度：趋势/广度/冲击/拥挤/波动 五维 0~8 分
   - 状态：normal / warning / fragile / crash
   - 动作：初减 0 / 0 / 25% / 40%；弱市+第二次冲击 → 50%
-  - 剩余仓位：峰值回撤 8% 移动止损（不预测顶，不因单日下跌砍掉全部仓位）
+  - 剩余仓位：峰值回撤 8% 清仓剩余（需浮盈曾达 +10%；不预测顶，不因单日下跌砍掉全部仓位）
 
 2026-11-21 接入 V6：新增 --asof / --expected-date / --stale-days / --mirror，
   输出 freshness 与「前日是否已初减」，供 V6 日报和看板共用。
+
+2026-11-27 Claude: 出场参数改读 analysis/exit_rules.py（与 09:20 盘前卡同一真源）；
+  文案统一为「浮盈曾达+10% 后回撤 8% 清仓剩余」，删除模糊的减/退说法。
 
 用法：
   python3 analysis/risk_state.py --asof 20261119 \
@@ -30,9 +33,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "backtest"))
 import rb_data  # noqa: E402
+from analysis.exit_rules import (  # noqa: E402
+    STOP_WARN_PCT, STOP_HARD_PCT, TRAIL_ACTIVATE_PCT, TRAIL_DD_PCT)
 
 SCHEMA = 1
-TRAIL = 0.08
+TRAIL = TRAIL_DD_PCT
+TRAIL_ACT = TRAIL_ACTIVATE_PCT
 LABEL = {"normal": "正常", "warning": "警戒", "fragile": "脆弱", "crash": "崩跌"}
 ACTION = {"normal": 0.0, "warning": 0.0, "fragile": 0.25, "crash": 0.40}
 KNOWN_STATES = tuple(LABEL)
@@ -182,15 +188,19 @@ def build(out_path: str | None = None, asof: str | None = None,
 
     if already:
         trim_text = (f"前日建议初减 {prev_trim:.0%}；若已执行，今日不重复；"
-                     f"若未执行，今日补执行。剩余仓位执行 {TRAIL:.0%} 移动止损")
+                     f"若未执行，今日补执行。剩余仓位按「浮盈曾达+{TRAIL_ACT:.0%} "
+                     f"后峰值收盘回撤 {TRAIL:.0%}」清仓")
     elif incremental > 0 and prev_trim > 0:
         trim_text = (f"今日较前日新增初减 {incremental:.0%}（累计 {trim:.0%}，若尚未执行）；"
-                     f"剩余仓位执行 {TRAIL:.0%} 移动止损")
+                     f"剩余仓位按「浮盈曾达+{TRAIL_ACT:.0%} 后峰值收盘回撤 "
+                     f"{TRAIL:.0%}」清仓")
     elif trim > 0:
         trim_text = (f"今日初减 {trim:.0%}（若尚未执行）；"
-                     f"剩余仓位自持有期最高收盘价回撤 {TRAIL:.0%} 即减/退")
+                     f"剩余仓位自持有期最高收盘价回撤 {TRAIL:.0%} 清仓"
+                     f"（需浮盈曾达+{TRAIL_ACT:.0%}）")
     else:
-        trim_text = f"不初减；持仓沿用「浮盈≥+10% 后回撤 {TRAIL:.0%}」"
+        trim_text = (f"不初减；持仓沿用「浮盈曾达+{TRAIL_ACT:.0%} 后回撤 "
+                     f"{TRAIL:.0%} 清仓剩余」")
 
     payload = {
         "schema": SCHEMA,
@@ -234,7 +244,9 @@ def build(out_path: str | None = None, asof: str | None = None,
             "previous_trim": prev_trim,
             "trim_text": trim_text,
             "trail_stop": TRAIL,
-            "note": "初减后剩余仓位按「持仓峰值回撤 8%」移动止损；不预测顶，不因单日下跌砍掉全部仓位。",
+            "note": (f"初减后剩余仓位按「浮盈曾达+{TRAIL_ACT:.0%} 后自持仓峰值收盘回撤 "
+                     f"{TRAIL:.0%}」清仓剩余；止损=成本-{STOP_WARN_PCT:.0%}减半/"
+                     f"-{STOP_HARD_PCT:.0%}清仓。不预测顶，不因单日下跌砍掉全部仓位。"),
         },
         "history": history,
         "validation": val,

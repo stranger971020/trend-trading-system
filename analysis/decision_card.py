@@ -12,6 +12,9 @@
 Changelog
 ─────────
 2026-09-25 Hermes: 新建。定义模型输出的使用接口。
+2026-11-27 Claude: ④ 出场口径改为读 analysis/exit_rules.py（与 09:20 盘前卡同一真源）：
+  浮盈曾达+10% 激活 · 峰值收盘回撤 8% 清仓剩余 · 成本 -8% 减半 / -13% 清仓。
+  删除旧的「浮亏 -10% 兜底止损」口径（与盘前卡 -8/-13 冲突）。
 """
 import os
 import sqlite3
@@ -26,6 +29,8 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from analysis.mainline import STOCK_DB, INDUSTRY_CSV  # noqa: E402
 from analysis.regime import current_regime  # noqa: E402
+from analysis.exit_rules import (  # noqa: E402
+    STOP_WARN_PCT, STOP_HARD_PCT, TRAIL_ACTIVATE_PCT, TRAIL_DD_PCT)
 
 # 各阶段 → 目标行业热度分位区间 (来自 industry_heat_report.md 实证)
 REGIME_TARGET_BAND = {
@@ -290,8 +295,9 @@ def render(c):
         L.append("   ⚠️ 当前候选预期收益全为负 → 模型建议观望，不建仓")
     L.append("")
     L.append("【④ 持仓卖出信号】（对已持仓，逐日检查）")
-    L.append("   浮盈≥+10% → 移动止盈激活，从最高点回撤8%即卖")
-    L.append("   浮亏≤-10% → 无条件止损")
+    L.append(f"   浮盈曾达+{TRAIL_ACTIVATE_PCT:.0%} → 激活；自峰值收盘回撤"
+             f"{TRAIL_DD_PCT:.0%} → 清仓剩余")
+    L.append(f"   浮亏≤-{STOP_WARN_PCT:.0%} → 减半；≤-{STOP_HARD_PCT:.0%} → 清仓")
     L.append("   持有>120交易日 → 时间止盈")
     L.append("")
     L.append("【⑤ 纪律】首仓≤1/3 · 同股间隔≥20日 · 单票≤25% · 行业≥4")
@@ -333,7 +339,9 @@ def render_push(c, link=None):
     if c["stocks"] and max(s.get("expect", 0) for s in c["stocks"]) < 0:
         L.append("　⚠️ 候选预期全为负 → 建议观望不建仓")
     L.append("")
-    L.append("<b>④ 出场</b> 浮盈≥+10%后回撤8%卖 · 浮亏-10%止损（兜底）")
+    L.append(f"<b>④ 出场</b> 浮盈曾达+{TRAIL_ACTIVATE_PCT:.0%}后回撤"
+             f"{TRAIL_DD_PCT:.0%}清仓剩余 · 浮亏-{STOP_WARN_PCT:.0%}减半/"
+             f"-{STOP_HARD_PCT:.0%}清仓")
     L.append("<b>⑤ 纪律</b> 首仓≤1/3 · 同股间隔≥20日 · 单票≤25% · 行业≥4")
     if link:
         L.append("")

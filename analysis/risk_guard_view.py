@@ -3,14 +3,23 @@
 2026-11-21 Claude。设计原则：
   - risk_state.py 只算事实（状态/初减/止损/新鲜度），不判断 V6 的仓位。
   - 本模块只被 v6_daily_report.py 调用，负责解决「进攻 vs 防守」的呈现冲突：
-      * 已有浮盈仓：以 frag_state 为动作权威（初减 + 8% 峰值回撤止损）
+      * 已有浮盈仓：以 frag_state 为动作权威（初减 + 8% 峰值回撤清仓）
       * 新仓/总仓：以 V6 温度档/决策单为方向，硬顶取 danger / index_risk / 阶段仓位最严者
       * 数据不可用/滞后：才暂停新建仓建议；有效但 fragile/crash 不暂停，只显示上限
   - 输出会写入 V6 summary["risk_guard"]，看板 ⑦ 直接消费，避免二次判断。
+
+Changelog
+─────────
+2026-11-27 Claude: 出场口径改读 analysis/exit_rules.py（单一真源）：
+  移动止盈激活=浮盈曾达+10%，峰值收盘回撤 8% 清仓剩余；
+  止损=成本 -8% 减半 / -13% 清仓。删除旧的 -10% 无条件止损口径。
 """
 from __future__ import annotations
 
 import re
+
+from analysis.exit_rules import (  # noqa: E402
+    STOP_WARN_PCT, STOP_HARD_PCT, TRAIL_ACTIVATE_PCT, TRAIL_DD_PCT)
 
 KNOWN = ("normal", "warning", "fragile", "crash")
 RISK_CAP = {"high": 0.50, "extreme": 0.30}
@@ -84,10 +93,14 @@ def resolve(guard: dict | None, *, trading_date: str,
         existing = {
             "authority": "legacy", "type": "legacy", "trim": 0.0,
             "trail_stop": 0.08, "trim_already_active": False,
-            "text": "风险状态不可用，沿用原纪律：浮盈≥+10%后回撤8%卖 · 浮亏-10%止损",
+            "text": (f"风险状态不可用，沿用原纪律：浮盈曾达+{TRAIL_ACTIVATE_PCT:.0%}"
+                     f"后回撤{TRAIL_DD_PCT:.0%}清仓剩余 · 浮亏-{STOP_WARN_PCT:.0%}减半/"
+                     f"-{STOP_HARD_PCT:.0%}清仓"),
         }
     elif state in ("fragile", "crash"):
-        text = act.get("trim_text") or f"初减 {trim:.0%}；剩余仓位自峰值回撤 8% 即减/退"
+        text = act.get("trim_text") or (
+            f"初减 {trim:.0%}；剩余仓位自峰值收盘回撤 {TRAIL_DD_PCT:.0%} 清仓"
+            f"（需曾达+{TRAIL_ACTIVATE_PCT:.0%}）")
         existing = {
             "authority": "frag_state", "type": "guard", "trim": trim,
             "trail_stop": float(act.get("trail_stop") or 0.08),
@@ -98,7 +111,8 @@ def resolve(guard: dict | None, *, trading_date: str,
         existing = {
             "authority": "legacy", "type": "legacy", "trim": 0.0,
             "trail_stop": 0.08, "trim_already_active": False,
-            "text": "不初减；持仓沿用「浮盈≥+10% 后回撤 8% 卖」",
+            "text": (f"不初减；持仓沿用「浮盈曾达+{TRAIL_ACTIVATE_PCT:.0%} 后回撤 "
+                     f"{TRAIL_DD_PCT:.0%} 清仓剩余」"),
         }
 
     # ── 进攻层：V6 新仓/总仓 ──
@@ -153,8 +167,8 @@ def resolve(guard: dict | None, *, trading_date: str,
         conflicts.append(new_entry["divergence"])
     if new_entry.get("ceiling_source") in ("脆弱度 danger", "指数风险"):
         conflicts.append(f"新仓上限严于阶段仓位：{new_entry['ceiling_source']}")
-    if ok and state in ("fragile", "crash"):
-        conflicts.append("出场规则切换：脆弱/崩跌时以峰值回撤 8% 替代 +10% 激活")
+    # 2026-11-27: 删除「脆弱/崩跌时以峰值回撤替代+10%激活」的冲突提示——
+    # 用户已裁定激活门槛统一为「浮盈曾达+10%」，不存在按大盘状态切换的例外。
     if ok and already:
         conflicts.append("前日已处脆弱/崩跌；初减按已执行处理，不重复减仓（若未执行则补执行）")
 

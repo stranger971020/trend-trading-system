@@ -15,6 +15,13 @@ v6_daily_report.py — V6 每日交易日报
 输出路径: reports/v6_daily/v6_daily_YYYYMMDD.html
 
 ── Changelog ──
+# 2026-11-27 Claude: ④ 出场文案改读 analysis/exit_rules.py（与 09:20 盘前卡同一真源）
+#               - 浮盈曾达+10% 激活 · 峰值收盘回撤 8% 清仓剩余 · 成本 -8% 减半/-13% 清仓
+#               - 删除旧的「浮亏 -10% 无条件止损」与「即减/退」表述
+# 2026-11-24 Claude: 情绪标签可读性修复（analysis/emotion_cycle.py 同源）
+#               - 「上升期」→「高潮期」；新增 phase_detail「单日爆发 / 连续高潮」，
+#                 展示端（HTML/Telegram/日志）按字段追加，缺字段自动降级。
+#               - emo_score 与回测口径不变，仅改标签；旧 JSON 无 phase_detail 时照常显示。
 # 2026-11-06 Hermes: 🏛️国家队雷达 section（HTML+TG同源）— compute_national_team()
 #   平准基金进出场信号(ETF份额×点位×杠杆交叉验证), try/except不阻塞日报;
 #   数据层=data_refresh L6步骤(national_team_updater); 详见 analysis/national_team.py
@@ -141,6 +148,8 @@ from analysis.shadow_portfolio import record_picks, attribute_backtest, score_lo
 from analysis.market_wave import wave_radar                            # noqa: E402
 from analysis.mainline import current_mainlines                        # noqa: E402
 from analysis.risk_guard_view import resolve as resolve_guard         # noqa: E402
+from analysis.exit_rules import (                                     # noqa: E402
+    STOP_WARN_PCT, STOP_HARD_PCT, TRAIL_ACTIVATE_PCT, TRAIL_DD_PCT)
 
 MODEL_DIR = os.path.join(PROJECT_ROOT, "data_storage", "lgb_models")
 FEAT_PARQUET = os.path.join(PROJECT_ROOT, "data_storage", "feature_matrix_v5.parquet")
@@ -798,10 +807,13 @@ def _guard_card_html(view) -> str:
 
 
 def _exit_text(view) -> str:
+    """2026-11-27: 改读 analysis/exit_rules.py（与 09:20 盘前卡同一真源）。"""
     if view and view.get("ok") and view.get("state") in ("fragile", "crash"):
-        return ("④ 出场(已有浮盈): 先按上条初减，剩余仓位自持有期最高收盘回撤8%即减/退 "
-                "· 浮亏-10%止损")
-    return "④ 出场: 浮盈≥+10%后从最高点回撤8%卖 · 浮亏-10%无条件止损(兜底)"
+        return (f"④ 出场(已有浮盈): 先按上条初减，剩余仓位自峰值收盘回撤"
+                f"{TRAIL_DD_PCT:.0%}清仓（需浮盈曾达+{TRAIL_ACTIVATE_PCT:.0%}）")
+    return (f"④ 出场: 浮盈曾达+{TRAIL_ACTIVATE_PCT:.0%}后从峰值回撤"
+            f"{TRAIL_DD_PCT:.0%}清仓剩余 · 浮亏-{STOP_WARN_PCT:.0%}减半/"
+            f"-{STOP_HARD_PCT:.0%}清仓")
 
 
 def _entry_pause_note(view) -> str:
@@ -1330,7 +1342,8 @@ function filterIndustry() {{
     emotion_html = ""
     if emotion_info:
         e = emotion_info
-        _ph_color = {"上升期": "#16a34a", "分歧期": "#f59e0b", "退潮期": "#dc2626"}.get(e.get("phase"), "#94a3b8")
+        _ph_color = {"高潮期": "#dc2626", "上升期": "#16a34a", "分歧期": "#f59e0b", "退潮期": "#dc2626"}.get(e.get("phase"), "#94a3b8")
+        _ph_detail = e.get("phase_detail") or ""
         _sr = "—" if e.get("seal_rate") is None else f"{e['seal_rate']*100:.0f}%"
         _pr = "—" if e.get("promotion_rate") is None else f"{e['promotion_rate']*100:.0f}%"
         _ur = "—" if e.get("updown_ratio") is None else f"{e['updown_ratio']:.2f}"
@@ -1341,7 +1354,7 @@ function filterIndustry() {{
       <div class="section-title">🎭 A股情绪周期 <span style="font-weight:400;color:#94a3b8">(市场结构 · EOD)</span></div>
       <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
         <div style="font-size:2.2rem;font-weight:800;color:{_ph_color};line-height:1.2">{e.get('emo_score')}<span style="font-size:1rem;color:#94a3b8">/100</span></div>
-        <div style="font-size:1.05rem;font-weight:700;color:{_ph_color}">{e.get('phase')}</div>
+        <div style="font-size:1.05rem;font-weight:700;color:{_ph_color}">{e.get('phase')}{(' · ' + _ph_detail) if _ph_detail else ''}</div>
         <div style="font-size:.78rem;color:#94a3b8">近5日: {_hist}</div>
       </div>
       <div class="dashboard-row" style="margin-top:12px">
@@ -1796,7 +1809,8 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
     # 情绪周期（市场结构层, 2026-09-25 新增）
     if emotion_info:
         e = emotion_info
-        lines.append(f"🎭 情绪: {e['emo_score']}/100 {e['phase']} · 涨停{e['limit_up']}/跌停{e['limit_down']} "
+        _ph_detail = e.get("phase_detail") or ""
+        lines.append(f"🎭 情绪: {e['emo_score']}/100 {e['phase']}{(' · ' + _ph_detail) if _ph_detail else ''} · 涨停{e['limit_up']}/跌停{e['limit_down']} "
                      f"· 最高{e['max_streak']}板 · 晋级{(e['promotion_rate'] or 0)*100:.0f}%")
         lines.append(f"　 双轴: 热度{e.get('hot_score')}(反向) · 恐慌{e.get('panic_score')}(见底)")
 
@@ -2023,7 +2037,8 @@ def main():
     try:
         emotion_info = compute_emotion(trading_date)
         if emotion_info:
-            print(f"🎭 情绪周期: {emotion_info['emo_score']}/100 {emotion_info['phase']} "
+            print(f"🎭 情绪周期: {emotion_info['emo_score']}/100 {emotion_info['phase']}"
+                  f"{(' · ' + emotion_info['phase_detail']) if emotion_info.get('phase_detail') else ''} "
                   f"(涨停{emotion_info['limit_up']}/跌停{emotion_info['limit_down']}/"
                   f"高度{emotion_info['max_streak']}/晋级{emotion_info['promotion_rate']})", file=sys.stderr)
         else:
