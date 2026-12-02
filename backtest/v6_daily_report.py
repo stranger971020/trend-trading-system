@@ -15,6 +15,9 @@ v6_daily_report.py — V6 每日交易日报
 输出路径: reports/v6_daily/v6_daily_YYYYMMDD.html
 
 ── Changelog ──
+# 2026-12-02 Claude: V6 TG 链接检查可靠性 —
+#   _url_ok 先直连再代理、5 次退避；Pages 等待 600→900s；链接仍不可达时
+#   降级发送正文（不带链接），不再整条跳过（避免丢日报；也不发 404 链接）。
 # 2026-12-02 Claude: 国家队雷达 NEUTRAL→EXIT 状态变化推送
 #   - 读上一份 v6_daily_*.json 的 national_team.verdict；仅「中性 → 离场」触发。
 #   - TG 置顶 🚨 一行 + HTML 红色横幅 + JSON 新增 national_team_transition 字段；
@@ -1739,7 +1742,7 @@ def _structure_telegram(lines: list[str]) -> list[str]:
     return out
 
 
-def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_info=None, stale_days=0, risk_info=None, preplan_info=None, emotion_info=None, attr_info=None, shadow_info=None, wave_info=None, mainline_info=None, card_info=None, team_info=None, risk_guard=None, quant_activity=None, national_team_transition=None):
+def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_info=None, stale_days=0, risk_info=None, preplan_info=None, emotion_info=None, attr_info=None, shadow_info=None, wave_info=None, mainline_info=None, card_info=None, team_info=None, risk_guard=None, quant_activity=None, national_team_transition=None, link_broken=False):
     """生成 Telegram 推送消息"""
     rules, (lo, hi), _ = _load_rules_config()
     temp = temp_info["temp"]
@@ -1936,7 +1939,11 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
     lines.append(_exit_text(risk_guard))
     lines.append("⑤ 纪律: 首仓≤1/3 · 同股间隔≥20日 · 单票≤25% · 行业≥4")
     lines.append("")
-    lines.append(f'📄 <a href="{url}">完整报告</a>')
+    if link_broken:
+        # 2026-12-02: 链接未就绪时不发 404 链接；正文照常推送，避免整条日报丢失。
+        lines.append("⚠️ 完整报告链接暂不可用（GitHub Pages 部署中）；正文见上方")
+    else:
+        lines.append(f'📄 <a href="{url}">完整报告</a>')
 
     # ── 总览（总分结构的「总」；细节仍保留在下方各段）──
     _regime_disp = (_card or {}).get("regime", regime)
@@ -1976,21 +1983,41 @@ def _redact(s: str) -> str:
     return s
 
 
-def _url_ok(url: str, timeout_s: int = 15, attempts: int = 3) -> bool:
-    """完整报告链接是否真的可访问（HTTP 200）。Telegram 发送前的硬闸门。"""
+def _url_ok(url: str, timeout_s: int = 15, attempts: int = 5) -> bool:
+    """完整报告链接是否真的可访问（HTTP 200）。
+
+    2026-12-02: ① 先直连（不继承代理 env），再退回默认 opener —— 本地代理抖动
+    会让 GitHub Pages 链接检查假阴性；② 5 次退避（5s），给 Pages 传播留时间；
+    ③ 失败时打印最后一次错误，便于日志定位。
+    """
     import time as _time
     import urllib.request
+    last = None
     for i in range(attempts):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=timeout_s) as r:
-                if r.status == 200:
-                    return True
-        except Exception:  # noqa: BLE001
-            pass
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        for opener in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                       urllib.request.build_opener()):
+            try:
+                with opener.open(req, timeout=timeout_s) as r:
+                    if r.status == 200:
+                        return True
+                    last = f"HTTP {r.status}"
+            except Exception as e:  # noqa: BLE001
+                last = f"{type(e).__name__}: {str(e)[:80]}"
         if i + 1 < attempts:
-            _time.sleep(2)
+            _time.sleep(5)
+    print(f"⚠️ 链接检查失败（{attempts} 次）: {last}", file=sys.stderr)
     return False
+
+
+def _urlopen_dual(req, timeout: int = 10):
+    """先直连、再回退默认 opener（代理 env）；GitHub Pages/API 检查用。"""
+    import urllib.request
+    try:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _wait_for_pages_deploy(commit_sha: str, timeout_s: int = 600, poll_s: int = 15) -> bool:
@@ -2018,7 +2045,7 @@ def _wait_for_pages_deploy(commit_sha: str, timeout_s: int = 600, poll_s: int = 
             req = urllib.request.Request(
                 f"https://api.github.com/repos/{repo}/actions/runs?head_sha={commit_sha}&per_page=1",
                 headers={"Authorization": f"token {token}", "Accept": "application/vnd.github+json"})
-            runs = _json.load(urllib.request.urlopen(req, timeout=10)).get("workflow_runs", [])
+            runs = _json.load(_urlopen_dual(req, 10)).get("workflow_runs", [])
             if runs:
                 run = runs[0]
                 if run["status"] == "completed":
@@ -2303,44 +2330,53 @@ def main():
             print("ℹ️ 无变更，跳过 git push", file=sys.stderr)
 
     # ── Telegram（等 GitHub Pages 部署成功后再推）──
+    link_url = f"{GITHUB_BASE}/v6_daily_{trading_date}.html"
     if args.print_msg:
+        _preview_ok = _url_ok(link_url)
+        if not _preview_ok:
+            print(f"⚠️ 完整报告链接当前不可访问: {link_url}", file=sys.stderr)
         _msg = generate_telegram_msg(trading_date, next_date, temp_info, decay_info,
                                      danger_info, stale_days, risk_info, preplan_info,
                                      emotion_info, attr_info, shadow_info, wave_info, mainline_info, card_info, team_info,
                                      risk_guard=risk_guard, quant_activity=quant_activity,
-                                     national_team_transition=team_transition)
+                                     national_team_transition=team_transition,
+                                     link_broken=not _preview_ok)
         print("\n" + "═" * 30 + " Telegram 消息预览 " + "═" * 30)
         print(_msg)
         print("═" * 76 + "\n")
-    link_url = f"{GITHUB_BASE}/v6_daily_{trading_date}.html"
-    if args.print_msg and not _url_ok(link_url):
-        print(f"⚠️ 完整报告链接当前不可访问: {link_url}", file=sys.stderr)
     if args.telegram:
         if deployed_sha:
-            deploy_ok = _wait_for_pages_deploy(deployed_sha, timeout_s=600)
+            # 2026-12-02: 600s → 900s；Pages 传播偶尔超过 10 分钟。
+            deploy_ok = _wait_for_pages_deploy(deployed_sha, timeout_s=900)
             if deploy_ok:
                 print("✅ GitHub Pages 部署成功，推送 Telegram", file=sys.stderr)
             else:
-                print("⚠️ GitHub Pages 部署超时/失败，继续做链接硬检查", file=sys.stderr)
-        # 硬闸门：链接不是 200 就不推送，避免发出 404 链接（2026-11-22 事故）
+                print("⚠️ GitHub Pages 部署超时/失败，继续做链接检查", file=sys.stderr)
+        # 2026-12-02: 链接不可达时不再整条跳过（会丢日报）；降级发正文、不带链接，
+        # 既避免 404 链接事故，也保证交易决策送达。
         _link_ok = _url_ok(link_url)
-        if not _link_ok:
-            pushed_failed = True
-            print(f"❌ 完整报告链接不可访问（{link_url}）— 跳过 Telegram 推送；请先 --deploy",
+        link_broken = not _link_ok
+        if link_broken:
+            print(f"⚠️ 完整报告链接不可访问（{link_url}）— 降级发送正文（不带链接）",
                   file=sys.stderr)
-        else:
-            try:
-                from notify.telegram_sender import send_single_message
-                msg = generate_telegram_msg(trading_date, next_date, temp_info, decay_info, danger_info, stale_days, risk_info, preplan_info, emotion_info, attr_info, shadow_info, wave_info, mainline_info, card_info, team_info, risk_guard=risk_guard, quant_activity=quant_activity, national_team_transition=team_transition)
-                ok = send_single_message(msg, parse_mode="HTML")
-                if ok:
-                    print("✅ Telegram 已推送", file=sys.stderr)
-                else:
-                    pushed_failed = True
-                    print("❌ Telegram 推送失败", file=sys.stderr)
-            except Exception as e:
+        try:
+            from notify.telegram_sender import send_single_message
+            msg = generate_telegram_msg(
+                trading_date, next_date, temp_info, decay_info, danger_info, stale_days,
+                risk_info, preplan_info, emotion_info, attr_info, shadow_info, wave_info,
+                mainline_info, card_info, team_info, risk_guard=risk_guard,
+                quant_activity=quant_activity,
+                national_team_transition=team_transition, link_broken=link_broken)
+            ok = send_single_message(msg, parse_mode="HTML")
+            if ok:
+                print("✅ Telegram 已推送" + ("（链接降级）" if link_broken else ""),
+                      file=sys.stderr)
+            else:
                 pushed_failed = True
-                print(f"❌ Telegram 异常: {_redact(str(e))}", file=sys.stderr)
+                print("❌ Telegram 推送失败", file=sys.stderr)
+        except Exception as e:
+            pushed_failed = True
+            print(f"❌ Telegram 异常: {_redact(str(e))}", file=sys.stderr)
 
         # 2026-12-02: NEUTRAL→EXIT 状态变化单独推送（同日重跑幂等；链接不可用也发短告警）
         if team_transition and team_transition.get("alert") and not _team_alert_seen and team_info:
