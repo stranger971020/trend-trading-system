@@ -11,6 +11,8 @@ venv/
 
 # V6 日报结构化摘要 JSON（本地跨系统消费，不公开）
 reports/v6_daily/*.json
+# 国家队状态变化推送的幂等 marker（2026-12-02，仅本地）
+reports/v6_daily/.national_team_alerted_*
 
 # 重放派生池子缓存（源数据变化自动重建，不入库）
 backtest/cache/pool_*.parquet

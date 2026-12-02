@@ -15,6 +15,11 @@ v6_daily_report.py — V6 每日交易日报
 输出路径: reports/v6_daily/v6_daily_YYYYMMDD.html
 
 ── Changelog ──
+# 2026-12-02 Claude: 国家队雷达 NEUTRAL→EXIT 状态变化推送
+#   - 读上一份 v6_daily_*.json 的 national_team.verdict；仅「中性 → 离场」触发。
+#   - TG 置顶 🚨 一行 + HTML 红色横幅 + JSON 新增 national_team_transition 字段；
+#   - 另发一条独立短告警（幂等 marker 只在推送成功后写；失败重跑可重试）。
+#   - 契约: generate_html/generate_telegram_msg 末尾追加 national_team_transition=None，向后兼容。
 # 2026-11-27 Claude: ④ 出场文案改读 analysis/exit_rules.py（与 09:20 盘前卡同一真源）
 #               - 浮盈曾达+10% 激活 · 峰值收盘回撤 8% 清仓剩余 · 成本 -8% 减半/-13% 清仓
 #               - 删除旧的「浮亏 -10% 无条件止损」与「即减/退」表述
@@ -836,7 +841,7 @@ def load_quant_activity(path: str = QUANT_ACTIVITY_DEFAULT):
         return None, f"量化活跃度解析失败: {e}"
 
 
-def generate_html(report_date, next_date, feat_date, price_date, model_ver, temp_info, decay_info, current_regime, danger_info=None, stale_days=0, risk_info=None, preplan_info=None, emotion_info=None, attr_info=None, shadow_info=None, wave_info=None, mainline_info=None, card_info=None, team_info=None, risk_guard=None, quant_activity=None):
+def generate_html(report_date, next_date, feat_date, price_date, model_ver, temp_info, decay_info, current_regime, danger_info=None, stale_days=0, risk_info=None, preplan_info=None, emotion_info=None, attr_info=None, shadow_info=None, wave_info=None, mainline_info=None, card_info=None, team_info=None, risk_guard=None, quant_activity=None, national_team_transition=None):
     """生成完整 HTML"""
     rules, (lo, hi), composite = _load_rules_config()
     n_folds_meta = _rules_n_folds()
@@ -1321,7 +1326,16 @@ function filterIndustry() {{
                         f"{_rc.get('core_out_amt_wan', 0)/1e4:.1f}亿 = "
                         f"{(_rc.get('ratio') or 0)*100:.0f}%（阈值{_rc.get('threshold', 0.5)*100:.0f}%）"
                         f" → {'调仓特征' if (_rc.get('ratio') or 0) >= _rc.get('threshold', 0.5) else '非调仓'}<br>")
-        team_html = f"""
+        # 2026-12-02: NEUTRAL→EXIT 状态变化横幅（与 TG/JSON 同源）
+        _alert_html = ""
+        if national_team_transition and national_team_transition.get("alert"):
+            _alert_html = (
+                "<div style='margin-bottom:14px;padding:12px 14px;border-radius:8px;"
+                "background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-weight:700'>"
+                f"🚨 国家队雷达状态变化：中性 → 离场信号"
+                f"（置信度 {_t.get('confidence', '—')}，数据截至 {_t.get('asof_date', '—')}）</div>"
+            )
+        team_html = _alert_html + f"""
     <div class="section">
       <div class="section-title">🏛️ 国家队雷达 <span style="font-weight:400;color:#94a3b8">(平准基金进出场 · ETF份额×点位×杠杆交叉验证 · 数据截至 {_t.get('asof_date', '—')})</span></div>
       <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:14px">
@@ -1580,6 +1594,61 @@ def _guard_tg_lines(view) -> list[str]:
     return [head, tail]
 
 
+def _load_prev_national_team(trading_date: str):
+    """读取上一份 V6 日报 JSON 的 national_team.verdict（状态变化告警用）。
+
+    2026-12-02: 只认 trading_date 更早的报告 — 同日重跑时不能把当前报告当“上一份”。
+    """
+    import glob
+    try:
+        paths = sorted(glob.glob(os.path.join(REPORTS_DIR, "v6_daily_*.json")),
+                       reverse=True)
+        for p in paths:
+            d = os.path.basename(p)[len("v6_daily_"):-len(".json")]
+            if not (d.isdigit() and len(d) == 8) or d >= trading_date:
+                continue
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            verdict = (data.get("national_team") or {}).get("verdict")
+            # 只看「紧邻上一份」；若它缺 verdict 就放弃，避免跨多日误触发
+            return d, verdict
+    except Exception:
+        pass
+    return None, None
+
+
+def _compute_team_transition(trading_date: str, team_info: dict | None) -> dict | None:
+    """NEUTRAL → EXIT 状态变化（2026-12-02 落地）。
+
+    只对「中性 → 离场」告警（用户指定）。返回 dict 供 TG/HTML/JSON 共用。
+    """
+    if not team_info or team_info.get("verdict") == "NO_DATA":
+        return None
+    prev_date, prev_verdict = _load_prev_national_team(trading_date)
+    if not prev_verdict:
+        return None
+    cur = team_info.get("verdict")
+    return {
+        "prev_date": prev_date,
+        "prev_verdict": prev_verdict,
+        "verdict": cur,
+        "alert": prev_verdict == "NEUTRAL" and cur == "EXIT",
+    }
+
+
+def _alert_marker_path(trading_date: str) -> str:
+    return os.path.join(REPORTS_DIR, f".national_team_alerted_{trading_date}")
+
+
+def _already_alerted(trading_date: str) -> bool:
+    """同日重跑幂等：只有「推送成功」后才写 marker。
+
+    2026-12-02: 不用报告 JSON 作幂等标记 — JSON 在推送前就落盘，
+    推送失败后重跑会被误判为已发，告警永久丢失。
+    """
+    return os.path.exists(_alert_marker_path(trading_date))
+
+
 def _structure_telegram(lines: list[str]) -> list[str]:
     """把既有的线性消息重排成「总览 → 大盘 → 行业 → 个股 → 执行/复盘」。
 
@@ -1599,7 +1668,7 @@ def _structure_telegram(lines: list[str]) -> list[str]:
             market.append(ln)
             cur = "market"
             continue
-        if s.startswith("⚠️"):
+        if s.startswith(("⚠️", "🚨")):
             head.append(ln)
             continue
         # 总览
@@ -1670,7 +1739,7 @@ def _structure_telegram(lines: list[str]) -> list[str]:
     return out
 
 
-def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_info=None, stale_days=0, risk_info=None, preplan_info=None, emotion_info=None, attr_info=None, shadow_info=None, wave_info=None, mainline_info=None, card_info=None, team_info=None, risk_guard=None, quant_activity=None):
+def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_info=None, stale_days=0, risk_info=None, preplan_info=None, emotion_info=None, attr_info=None, shadow_info=None, wave_info=None, mainline_info=None, card_info=None, team_info=None, risk_guard=None, quant_activity=None, national_team_transition=None):
     """生成 Telegram 推送消息"""
     rules, (lo, hi), _ = _load_rules_config()
     temp = temp_info["temp"]
@@ -1706,6 +1775,14 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
         f"🌡️ 温度 <b>{fmt_num(temp, 1)}/100</b> {level} · 阶段 <b>{(_card or {}).get('regime', regime)}</b>{_std_sfx}",
         f"① 进攻/新仓仓位 <b>{_pos_disp}</b>{(_entry_pause_note(risk_guard) if not str(_pos_disp).startswith('暂停') else '')} · V6档 {size} · 历史T+1胜率 {fmt_pct(hist_t1)}{_exc_txt}",
     ]
+    # 2026-12-02: 国家队 NEUTRAL→EXIT 状态变化置顶（main 计算，HTML/JSON 同源）
+    if national_team_transition and national_team_transition.get("alert") and team_info:
+        _lbl = {"EXIT": "离场", "ENTRY": "入场", "ROTATE": "调仓", "NEUTRAL": "中性"}
+        lines.insert(0, (
+            f"🚨 <b>国家队信号变化: {_lbl.get(national_team_transition.get('prev_verdict'), national_team_transition.get('prev_verdict'))}"
+            f" → {_lbl.get(national_team_transition.get('verdict'), national_team_transition.get('verdict'))}</b>"
+            f"（置信度 {team_info.get('confidence', '—')}，"
+            f"数据截至 {team_info.get('asof_date', '—')}）"))
     if _act and not (risk_guard and not risk_guard.get("ok")
                      and any(w in _act for w in ("低吸", "建仓", "买入", "可积极", "反弹"))):
         lines.append(f"　本阶段动作: {_act}")
@@ -2078,6 +2155,18 @@ def main():
     except Exception as e:
         print(f"⚠️ 国家队雷达失败(不阻塞日报): {_redact(str(e))}", file=sys.stderr)
 
+    # 2026-12-02: NEUTRAL→EXIT 状态变化检测（必须在写新 JSON 前读旧报告）
+    team_transition = None
+    _team_alert_seen = True   # 默认视为已发，只有确认可发时才置 False
+    try:
+        team_transition = _compute_team_transition(trading_date, team_info)
+        _team_alert_seen = _already_alerted(trading_date)
+        if team_transition and team_transition.get("alert"):
+            print(f"🚨 国家队状态变化: {team_transition['prev_verdict']}({team_transition['prev_date']}) "
+                  f"→ EXIT — {'已发过(重跑幂等跳过)' if _team_alert_seen else '将额外推送'}", file=sys.stderr)
+    except Exception as e:
+        print(f"⚠️ 国家队状态变化检测失败(不阻塞日报): {_redact(str(e))}", file=sys.stderr)
+
     # ── 影子组合：记录当日建议 + 策略归因（复盘层, 2026-09-25 Hermes 新增）──
     attr_info = shadow_info = None
     try:
@@ -2135,7 +2224,8 @@ def main():
     html = generate_html(trading_date, next_date, feat_date, price_date, model_ver,
                          temp_info, decay_info, temp_info["regime"], danger_info, stale_days, risk_info, preplan_info,
                          emotion_info, attr_info, shadow_info, wave_info, mainline_info, card_info, team_info,
-                         risk_guard=risk_guard, quant_activity=quant_activity)
+                         risk_guard=risk_guard, quant_activity=quant_activity,
+                         national_team_transition=team_transition)
 
     os.makedirs(REPORTS_DIR, exist_ok=True)
     html_path = os.path.join(REPORTS_DIR, f"v6_daily_{trading_date}.html")
@@ -2179,6 +2269,7 @@ def main():
             "wave": wave_info,
             "mainline": mainline_info,
             "national_team": team_info,
+            "national_team_transition": team_transition,
             "decision_card": card_info,
             "attribution": attr_info,
             "shadow": shadow_info,
@@ -2216,7 +2307,8 @@ def main():
         _msg = generate_telegram_msg(trading_date, next_date, temp_info, decay_info,
                                      danger_info, stale_days, risk_info, preplan_info,
                                      emotion_info, attr_info, shadow_info, wave_info, mainline_info, card_info, team_info,
-                                     risk_guard=risk_guard, quant_activity=quant_activity)
+                                     risk_guard=risk_guard, quant_activity=quant_activity,
+                                     national_team_transition=team_transition)
         print("\n" + "═" * 30 + " Telegram 消息预览 " + "═" * 30)
         print(_msg)
         print("═" * 76 + "\n")
@@ -2231,14 +2323,15 @@ def main():
             else:
                 print("⚠️ GitHub Pages 部署超时/失败，继续做链接硬检查", file=sys.stderr)
         # 硬闸门：链接不是 200 就不推送，避免发出 404 链接（2026-11-22 事故）
-        if not _url_ok(link_url):
+        _link_ok = _url_ok(link_url)
+        if not _link_ok:
             pushed_failed = True
             print(f"❌ 完整报告链接不可访问（{link_url}）— 跳过 Telegram 推送；请先 --deploy",
                   file=sys.stderr)
         else:
             try:
                 from notify.telegram_sender import send_single_message
-                msg = generate_telegram_msg(trading_date, next_date, temp_info, decay_info, danger_info, stale_days, risk_info, preplan_info, emotion_info, attr_info, shadow_info, wave_info, mainline_info, card_info, team_info, risk_guard=risk_guard, quant_activity=quant_activity)
+                msg = generate_telegram_msg(trading_date, next_date, temp_info, decay_info, danger_info, stale_days, risk_info, preplan_info, emotion_info, attr_info, shadow_info, wave_info, mainline_info, card_info, team_info, risk_guard=risk_guard, quant_activity=quant_activity, national_team_transition=team_transition)
                 ok = send_single_message(msg, parse_mode="HTML")
                 if ok:
                     print("✅ Telegram 已推送", file=sys.stderr)
@@ -2248,6 +2341,34 @@ def main():
             except Exception as e:
                 pushed_failed = True
                 print(f"❌ Telegram 异常: {_redact(str(e))}", file=sys.stderr)
+
+        # 2026-12-02: NEUTRAL→EXIT 状态变化单独推送（同日重跑幂等；链接不可用也发短告警）
+        if team_transition and team_transition.get("alert") and not _team_alert_seen and team_info:
+            try:
+                from notify.telegram_sender import send_single_message
+                _lbl = {"EXIT": "离场", "ENTRY": "入场", "ROTATE": "调仓", "NEUTRAL": "中性"}
+                _alert = (
+                    "🚨 <b>国家队雷达状态变化</b>\n"
+                    f"中性 → {_lbl.get(team_transition.get('verdict'), team_transition.get('verdict'))}"
+                    f"（置信度 {team_info.get('confidence', '—')}）\n"
+                    f"数据截至 {team_info.get('asof_date', '—')} · 上一份 {team_transition.get('prev_date')}"
+                )
+                if _link_ok:
+                    _alert += f"\n{link_url}"
+                if send_single_message(_alert, parse_mode="HTML"):
+                    try:
+                        with open(_alert_marker_path(trading_date), "w", encoding="utf-8") as f:
+                            f.write(datetime.now().isoformat())
+                    except Exception:
+                        pass
+                    print("✅ 国家队状态变化告警已单独推送", file=sys.stderr)
+                else:
+                    pushed_failed = True
+                    print("❌ 国家队状态变化告警推送失败（未写幂等 marker，重跑可重试）",
+                          file=sys.stderr)
+            except Exception as e:
+                pushed_failed = True
+                print(f"❌ 国家队状态变化告警异常: {_redact(str(e))}", file=sys.stderr)
 
     # 2026-09-15 Claude: 推送通道失败必须反映到退出码。
     #   背景: 09-05~09-14 Telegram 401 静默失败 11 天 — 旧版此处恒 exit 0，

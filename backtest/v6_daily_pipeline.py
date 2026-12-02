@@ -10,6 +10,9 @@ v6_daily_pipeline.py — V6 日报生产管道
   python3 backtest/v6_daily_pipeline.py --telegram --deploy  # 完整流程+推送
 
 ── Changelog ──
+# 2026-12-02 Claude: 重训节奏修复 — refresh_models() 原用模型文件名后缀（标签日期，落后
+#   10-12 天）算 age，导致每天重训；改为模型文件 mtime（真实训练时间）判断 7 天。
+#   周日 02:30 独立 cron 已删（与管道重复）；周一/每 7 天由本管道负责。
 # 2026-09-15 Claude: 修复"静默失败" — 下游 stderr 全量分级回显(❌→ERROR / ⚠️→WARNING /
 #   其余→INFO)，并透传 v6_daily_report.py 的非零退出码。
 #   旧过滤器 `if "✅" in line or "温度" in line` 只回显成功行 → 失败行全丢，
@@ -252,17 +255,23 @@ def refresh_stock_daily():
 
 
 def refresh_models():
-    """检查是否需要周度重训练"""
-    model_files = [f for f in os.listdir(MODEL_DIR) if f.startswith("v6_momentum_")]
+    """检查是否需要周度重训练。
+
+    2026-12-02 Claude: 原逻辑用模型文件名后缀（标签日期，通常落后 10-12 天）算 age，
+    导致每天都被判定为"已 10 天"→ 每日重训。改为用模型文件 mtime（真实训练时间），
+    恢复设计中的周度节奏；周日独立 cron 已删，周一 02:45 管道负责本周重训。
+    """
+    import glob
+    model_files = glob.glob(os.path.join(MODEL_DIR, "v6_*_*.pkl"))
     if not model_files:
         logger.info("无模型，执行初始训练...")
         return _run_retrain()
-    latest = max(f.split("_")[-1].replace(".pkl", "") for f in model_files)
-    age = (datetime.now() - datetime.strptime(latest, "%Y%m%d")).days
-    if age >= 7:
-        logger.info("模型已 %d 天，执行周度重训练...", age)
+    newest_mtime = max(os.path.getmtime(f) for f in model_files)
+    age_days = (datetime.now().timestamp() - newest_mtime) / 86400
+    if age_days >= 7:
+        logger.info("模型文件最近训练 %.1f 天前，执行周度重训练...", age_days)
         return _run_retrain()
-    logger.info("模型新鲜 (%d 天), 跳过重训练", age)
+    logger.info("模型文件 %.1f 天前训练（<7 天），跳过重训练", age_days)
     return True
 
 
