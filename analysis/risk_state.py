@@ -125,6 +125,37 @@ def _atomic_write(path: str, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+def _leverage(asof: str):
+    """两融杠杆环境（只做提示，不进入 0-8 脆弱度评分）。"""
+    try:
+        c = sqlite3.connect(rb_data.DB)
+        rows = c.execute(
+            "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye,0)) "
+            "FROM margin_cache WHERE trade_date<=? "
+            "GROUP BY trade_date HAVING COUNT(*)>=4000 "
+            "ORDER BY trade_date DESC LIMIT 66", (asof,)).fetchall()
+        c.close()
+    except Exception:  # noqa: BLE001
+        return None
+    if len(rows) < 6:
+        return None
+    rows = list(reversed(rows))
+    tot = [(r[1] + r[2]) / 1e8 for r in rows]
+    chg5 = (tot[-1] / tot[-6] - 1) * 100
+    hist = [(tot[i] / tot[i - 5] - 1) * 100 for i in range(5, len(tot) - 1)]
+    z = None
+    if len(hist) >= 20:
+        mu = sum(hist) / len(hist)
+        sd = (sum((x - mu) ** 2 for x in hist) / len(hist)) ** 0.5
+        z = (chg5 - mu) / sd if sd else None
+    regime = ("杠杆加速" if (z is not None and z >= 2)
+              else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
+    return {"asof": rows[-1][0], "total_yi": round(tot[-1], 0),
+            "chg_5d_pct": round(chg5, 2),
+            "z": round(z, 2) if z is not None else None,
+            "regime": regime}
+
+
 def build(out_path: str | None = None, asof: str | None = None,
           expected_date: str | None = None, stale_days: int | None = None,
           mirror_path: str | None = None) -> dict:
@@ -232,6 +263,7 @@ def build(out_path: str | None = None, asof: str | None = None,
             "ivol_ratio": round(float(r["ivol_ratio"]), 4),
             "lu": int(r["lu"]), "ld": int(r["ld"]),
         },
+        "leverage": _leverage(asof),
         "action": {
             "initial_trim": trim,
             "initial_trim_reason": (

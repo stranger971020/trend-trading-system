@@ -703,6 +703,37 @@ def compute_fragility_info():
         return None
 
 
+def _leverage_watch(asof_date):
+    """两融杠杆观察（不进入 G1-G5 评分，仅提示）。"""
+    try:
+        conn = sqlite3.connect(STOCK_DB)
+        try:
+            rows = conn.execute(
+                "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye,0)) "
+                "FROM margin_cache WHERE trade_date<=? "
+                "GROUP BY trade_date HAVING COUNT(*)>=4000 "
+                "ORDER BY trade_date DESC LIMIT 66", (asof_date,)).fetchall()
+        finally:
+            conn.close()
+        if len(rows) < 6:
+            return None
+        rows = list(reversed(rows))
+        tot = [(r[1] + r[2]) / 1e8 for r in rows]
+        chg5 = (tot[-1] / tot[-6] - 1) * 100
+        hist = [(tot[i] / tot[i - 5] - 1) * 100 for i in range(5, len(tot) - 1)]
+        z = None
+        if len(hist) >= 20:
+            mu = sum(hist) / len(hist)
+            sd = (sum((x - mu) ** 2 for x in hist) / len(hist)) ** 0.5
+            z = (chg5 - mu) / sd if sd else None
+        regime = ("杠杆加速" if (z is not None and z >= 2)
+                  else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
+        return {"asof": rows[-1][0], "chg_5d_pct": round(chg5, 2),
+                "z": round(z, 2) if z is not None else None, "regime": regime}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def compute_index_risk(asof_date):
     """计算 Index Risk Gauge 组合评分 → 风险档位（常驻风险卡片）。
 
@@ -746,6 +777,7 @@ def compute_index_risk(asof_date):
             "advice": advice, "asof": str(row["trade_date"]),
             "active_signals": active,
             "signals": {name: int(row[name]) for name, _ in RISK_COMPONENTS},
+            "leverage_watch": _leverage_watch(asof_date),
         }
     except Exception as e:
         print(f"⚠️ Index Risk 计算失败（忽略，不影响日报）: {e}", file=sys.stderr)
@@ -799,6 +831,13 @@ def _guard_card_html(view) -> str:
     div_html = (f'<span style="color:#b45309">⚠️ {_esc(div)}</span><br>' if div else "")
     stale = view.get("stale_days") or 0
     stale_txt = f" · 数据滞后 {stale} 个交易日" if stale else ""
+    lev = view.get("leverage") or {}
+    lev_html = ""
+    if lev.get("regime") in ("杠杆加速", "去杠杆压力"):
+        lev_html = (f'<br>📈 杠杆环境：<b>{_esc(lev.get("regime"))}</b>'
+                    f'（两融 {lev.get("total_yi", "—")}亿，5日'
+                    f'{lev.get("chg_5d_pct", 0):+.2f}%，z={lev.get("z", "—")}，'
+                    f'asof {_esc(lev.get("asof"))}；仅提示，不计入脆弱度）')
     return f"""
   <div style="margin-top:12px;padding:10px 12px;border-left:3px solid #7c3aed;background:#faf5ff">
     <div style="font-weight:600;color:#6d28d9">🛡 浮盈保护 · 防守层（适用对象：已有浮盈仓）</div>
@@ -807,7 +846,7 @@ def _guard_card_html(view) -> str:
     <div style="font-size:.84rem;margin-top:6px">
       ✂️ 已有浮盈仓：{_esc(ex.get('text'))}<br>
       🧱 新仓/总仓上限：<b>{_esc(ne.get('ceiling_text'))}</b><br>
-      {div_html}
+      {div_html}{lev_html}<br>
       <span style="color:#64748b">进攻/新仓建议见上方温度档与决策单；本块只处理已有浮盈/当前持仓，不覆盖 V6 进攻层。</span><br>
       <span style="color:#94a3b8">口径：初减=已有浮盈仓比例；上限=新仓/总仓占总资金比例。</span>
     </div>
@@ -931,6 +970,12 @@ def generate_html(report_date, next_date, feat_date, price_date, model_ver, temp
         bar_color = {"low": "#16a34a", "medium": "#f59e0b", "high": "#f97316", "extreme": "#dc2626"}.get(rl["level"], "#94a3b8")
         bar_w = min(100, rl["score"] / 6 * 100)
         active_txt = "、".join(rl["active_signals"]) if rl["active_signals"] else "无 — 市场技术面正常"
+        _lw = rl.get("leverage_watch") or {}
+        lev_watch_txt = ""
+        if _lw.get("regime") in ("杠杆加速", "去杠杆压力"):
+            lev_watch_txt = (f"<br>📈 杠杆观察（不计分）：<b>{_esc(_lw.get('regime'))}</b>"
+                             f"（两融5日{_lw.get('chg_5d_pct', 0):+.2f}%，z={_lw.get('z', '—')}，"
+                             f"asof {_esc(_lw.get('asof'))}）")
         risk_html = f"""
     <div class="section">
       <div class="section-title">📊 大盘技术风险 <span style="font-weight:400;color:#94a3b8">(Index Risk Gauge)</span></div>
@@ -945,7 +990,7 @@ def generate_html(report_date, next_date, feat_date, price_date, model_ver, temp
         <div style="background:{bar_color};border-radius:6px;height:10px;width:{bar_w:.0f}%"></div>
       </div>
       <div style="font-size:.82rem;color:#475569;line-height:1.7">
-        触发信号: <b>{active_txt}</b><br>
+        触发信号: <b>{active_txt}</b>{lev_watch_txt}<br>
         <span style="color:#94a3b8">MA破位:{'✅' if rl['signals'].get('A_MA破位') else '—'} 深度回撤:{'✅' if rl['signals'].get('B_深度回撤') else '—'} 广度崩塌:{'✅' if rl['signals'].get('C_广度崩塌') else '—'} 波动率扩张:{'✅' if rl['signals'].get('D_波动率扩张') else '—'} 突发破位:{'✅' if rl['signals'].get('E_突发破位') else '—'} 弱势领跌:{'✅' if rl['signals'].get('F_弱势领跌') else '—'}</span>
       </div>
       <div style="margin-top:10px;padding:10px 12px;background:#f8fafc;border-radius:8px;font-size:.85rem;color:#475569">

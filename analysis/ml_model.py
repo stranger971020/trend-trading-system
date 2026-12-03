@@ -3,6 +3,18 @@ from __future__ import annotations
 ML 评分模型 V4 — 三分组 LightGBM + 全量特征体系
 
 # ── Changelog ──
+# 2026-09-03 Claude: float32 边界压缩试验 → 已回退(保 f64 逐位可复现)。
+#               实测高水位仅 21.1→17.7GB(ps 活内存 ~11.5GB), 但 47% 单元低比特变动 +
+#               mom20 排名翻转 27/4963(0.54%) + 近零值特征相对误差放大 —— pandas 标量运算
+#               (*100 /x fillna) 把 f32 逐处顶回 f64, 阶段内净省有限, 成本>收益, 用户决策回退。
+#               真实内存修复(保留): retrain_ml 增量流式追加(A+B, ~100GB→~21GB 高水位), 见 retrain_ml.py。
+# 2026-08-19 Claude: PWin 伪影修复 — 长窗口特征"伪0"改保留 NaN
+#               HIST_INSUFFICIENT_FEATURES = {mom45/60/75/90/120, ma60/80/90/120/250_dev,
+#               rsi_60, vol_surprise}: 历史不足时保持 NaN, 不伪装真实0
+#               ① 向量化长MA min_periods=1→p(>=60) ② 全局 fillna(0) 跳过该集
+#               ③ 逐股旧路径 else 0→else float('nan')
+#               配合 retrain_ml LOOKBACK_BUFFER 60→400 使用; 训练/预测处 fillna(0) 不变
+#               (存NaN不改模型输入语义), 仅避免把"无历史"错记为"真零"
 # 2026-07-29 Claude: 修复静态缓存导致每日 Top5 雷同
 #               根因: _rerank_via_cache 用 cache.groupby().last() 取
 #                     训练时产生的静态 parquet 文件，每日评分不变
@@ -395,6 +407,14 @@ ALL_FEATURES_V4 = (
 )
 ALL_FEATURES = list(dict.fromkeys(list(ALL_FEATURES_V4) + V5_EXT_FEATURES))
 
+# 长窗口特征（2026-08-19 新增）: 历史不足时保留 NaN, 不写为字面量0
+# 防止增量窗口 < 最长回看时, 把"无数据"伪装成真实0 污染 PWin
+HIST_INSUFFICIENT_FEATURES = {
+    "mom45", "mom60", "mom75", "mom90", "mom120",
+    "ma60_dev", "ma80_dev", "ma90_dev", "ma120_dev", "ma250_dev",
+    "rsi_60", "vol_surprise",
+}
+
 # 分组配置
 GROUP_CONFIG = {
     "micro": {
@@ -673,8 +693,8 @@ def build_feature_matrix(
             mom10 = _safe_div(close_i, closes[i-10]) * 100 - 100 if closes[i-10] > 0 else 0
             mom20 = _safe_div(close_i, closes[i-20]) * 100 - 100 if closes[i-20] > 0 else 0
 
-            # mom60
-            mom60 = 0.0
+            # mom60 (历史不足保留 NaN, 2026-08-19)
+            mom60 = float("nan")
             if i >= 60 and closes[i-60] > 0:
                 mom60 = _safe_div(close_i, closes[i-60]) * 100 - 100
 
@@ -724,9 +744,9 @@ def build_feature_matrix(
             ma5_dev  = _safe_div(close_i, ma5) * 100 - 100
             ma10_dev = _safe_div(close_i, ma10) * 100 - 100
             ma20_dev = _safe_div(close_i, ma20) * 100 - 100
-            ma60_dev = _safe_div(close_i, ma60) * 100 - 100 if i >= 59 else 0
-            ma120_dev = _safe_div(close_i, ma120) * 100 - 100 if i >= 119 else 0
-            ma250_dev = _safe_div(close_i, ma250) * 100 - 100 if i >= 249 else 0
+            ma60_dev = _safe_div(close_i, ma60) * 100 - 100 if i >= 59 else float("nan")
+            ma120_dev = _safe_div(close_i, ma120) * 100 - 100 if i >= 119 else float("nan")
+            ma250_dev = _safe_div(close_i, ma250) * 100 - 100 if i >= 249 else float("nan")
 
             # 均线排列评分: MA5>MA10>MA20>MA60? 多头排列
             arr_score = 0
@@ -1400,6 +1420,12 @@ def add_external_data_features(
         margin["rzye_lag"] = margin.groupby(COL_TS_CODE)["rzye"].shift(1)
         margin["margin_net_buy"] = (margin["rzye"] - margin["rzye_lag"]).fillna(0)
         margin["margin_buy_intensity"] = margin["margin_buy_intensity"].fillna(0)
+        # 防未来函数：T 日两融 T+1 才发布 → t 日特征使用 t-1 日两融。
+        # 把 margin 日期映射到日历上的下一个交易日，再 join。
+        _cal = sorted(str(x) for x in df[COL_TRADE_DATE].unique())
+        _nxt = {d: _cal[i + 1] for i, d in enumerate(_cal[:-1])}
+        margin[COL_TRADE_DATE] = margin[COL_TRADE_DATE].astype(str).map(_nxt)
+        margin = margin.dropna(subset=[COL_TRADE_DATE])
 
         margin_feats = margin.set_index([COL_TS_CODE, COL_TRADE_DATE])[
             ["margin_balance_change", "margin_buy_intensity", "margin_net_buy"]
@@ -1606,6 +1632,28 @@ def _rsi_vec(series: pd.Series, period: int) -> pd.Series:
     return 100.0 - 100.0 / (1.0 + rs)
 
 
+def _ignore_fragmentation_warning(func):
+    """抑制 DataFrame 高碎片化 PerformanceWarning（装饰器）。
+
+    add_v5_extension_features 逐列构建 ~300 列特征 → 帧超 pandas 碎片阈值
+    (100 blocks) 后每次赋值都刷一条 PerformanceWarning（单次运行数千条）。
+    警告非致命，但会淹没 stderr——data_refresh 只记录 stderr[-500:]，真实异常
+    (如 OOM/其它 traceback) 会被警告尾巴盖掉，导致误诊。此处显式忽略该已知告警。
+    注: 底层碎片化仍是性能隐患(赋值/局部写入慢)，根治应改为 pd.concat 一次性构建
+    (pandas 官方建议)；此改动仅为日志卫生，2026-09-03 Claude。
+    """
+    import functools
+    import warnings as _w
+
+    @functools.wraps(func)
+    def _wrapper(*args, **kwargs):
+        with _w.catch_warnings():
+            _w.simplefilter("ignore", pd.errors.PerformanceWarning)
+            return func(*args, **kwargs)
+    return _wrapper
+
+
+@_ignore_fragmentation_warning
 def add_v5_extension_features(
     feature_df: pd.DataFrame,
     stock_daily_df: pd.DataFrame | None = None,
@@ -2244,7 +2292,9 @@ def build_feature_matrix_vectorized(
 
     # ── 均线 ──
     for p in [5, 10, 20, 60, 120, 250]:
-        ma = grp[COL_CLOSE].transform(lambda x, pp=p: x.rolling(pp, min_periods=1).mean())
+        # 长窗口(>=60) min_periods=p: 历史不足时保留 NaN, 不产"部分窗口"伪 MA(2026-08-19)
+        mp = p if p >= 60 else 1
+        ma = grp[COL_CLOSE].transform(lambda x, pp=p, mpp=mp: x.rolling(pp, min_periods=mpp).mean())
         df[f"_ma{p}"] = ma
         df[f"ma{p}_dev"] = (df[COL_CLOSE] / ma - 1) * 100
     df["ma_cross"] = (df["_ma5"] > df["_ma20"]).astype(float)
@@ -2474,9 +2524,9 @@ def build_full_feature_matrix(
     df = add_v5_extension_features(df, stock_daily_df, stock_mapping)
     logger.info("  → %d 列", len(df.columns))
 
-    # 统一填充
+    # 统一填充（长窗口特征保留 NaN, 防止不足历史被伪装成真实0 污染 PWin, 2026-08-19）
     for c in ALL_FEATURES:
-        if c in df.columns:
+        if c in df.columns and c not in HIST_INSUFFICIENT_FEATURES:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
 
     return df
