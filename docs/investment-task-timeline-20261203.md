@@ -21,8 +21,9 @@
 | **08:35** | `national_team_updater.py --verify` | 份额新鲜度/缺口/核心池 8/8 日志；失败 exit 2 | `etf_share`、`etf_daily`、`sw_index_daily` 交易日历 |
 | **09:15** | `policy-signal app.run preflight` | 源探活日志；无 TG | 7 个官方直抓源 |
 | **09:17** | `refresh_t1_shares.py`（T+1 复核） | 修订/切日提示 TG；`etf_share_ingest`、`etf_share`、`nt_shares_szse.json` | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存、晚间价格基准 |
-| **09:20** | `preopen_discipline.py` | **盘前纪律卡 TG**（仓位/持仓/出场/预案） | 最新 V6 JSON、`policy/latest.json`、`data/ledger.json`、`data/account.json`、腾讯实时 |
+| **09:20** | `preopen_discipline.py` | **盘前纪律卡 TG**（仓位/持仓/出场/预案 + 两融环境；T 日未就绪只报 asof、不降级） | 最新 V6 JSON、`policy/latest.json`、`data/ledger.json`、`data/account.json`、腾讯实时、`margin_cache` |
 | **09:20** | `intraday_monitor_bot.py`（launchd） | 预案触发 TG、15:00 收工总结、`intraday_monitor_<D>.log` | 腾讯/新浪指数实时、预案规则；30 秒轮询至 15:00；普通模式（12-04 起） |
+| **08:05 / 08:35 / 09:05** | `refresh_margin.py`（T+1 两融刷新） | 抓 T 日两融（最新完整日必须==看板数据日 D）→ 刷新看板 ⑩ + 行业流向 + 重渲染/发布；**未就绪 exit 2，不降级** | Tushare `margin_detail`（交易所/东财/中证数据 T 日晚间实测均只有 T-1）；`margin_cache` |
 | **08:50** | `dashboard_health.py --phase preopen` | **开盘前自检 TG（仅异常）**：V6 02:45、要闻 08:30 是否产出（过了点无自动重试）；09:17 能救的份额/主力只降级提示 | V6 摘要、`news_digest`、`quant_data.json`；在 09:17 T+1 复核之前 |
 | **09:25** | `dashboard_health.py --phase morning` | **盘前复核 TG（仅异常）**：09:17 后仍缺沪市/主力/深市 → 必须在开盘前人工处理 | `quant_data.json`、`dashboard_investment.html`、`verify_quant.py`；09:17 T+1 复核之后、09:30 开盘之前 |
 
