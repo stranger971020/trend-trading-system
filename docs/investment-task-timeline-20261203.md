@@ -1,0 +1,94 @@
+# 投资相关任务时间线（as of 2026-12-03）
+
+> 时区：北京时间。默认“工作日”，特别标注的除外。
+> 本表只列当前生效任务；已暂停/已删除单列在最后。
+
+## 一、凌晨：数据与模型底座
+
+| 时间 | 任务 | 产物/推送 | 依赖的数据/源 |
+|---|---|---|---|
+| **00:10** | `data_refresh.py` | `stock_daily`、`sw_index_daily`、`sw_l2_index_daily`、`margin_cache`、`moneyflow_cache`、`etf_share`、`etf_daily`；V4/V5 特征矩阵；日志 | Tushare `trade_cal/daily/fund_share/fund_daily/margin`；AKShare 指数；东财资金流；约 65 分钟（到 01:15 左右） |
+| **02:02** | `daily_bot_doc_check.py`（全量） | 健康检查状态、运维手册、TG 摘要 | 各任务日志、DB、cron、launchd、`schedules.json`；**支撑性**，不产出投资信号 |
+| **02:45** | `v6_daily_pipeline.py --telegram --deploy` | `reports/v6_daily/v6_daily_<D>.html/json`；TG 日报；GitHub Pages；模型 mtime≥7 天时重训 | `stock_daily`、V4/V5、模型 pkl、`risk_state.json`、`etf_share`、`sw_index_daily`、`margin_cache`、情绪/决策卡 |
+| **03:00（每月1日）** | `policy-signal app.run selfcheck` | 18 项自检日志（当前 18/18） | 政策 DB、事件库、归档、源健康 |
+
+## 二、早间：新闻、数据校验、盘前
+
+| 时间 | 任务 | 产物/推送 | 依赖的数据/源 |
+|---|---|---|---|
+| **07:15** | `journal_bot.py sync --nudge` | 复盘结果回填/渲染/催办；`records/`、`ledger.json` | 复盘 records、行情、ledger；daemon 可能同时 sync（幂等） |
+| **08:30** | `news_daily.sh`（Hermes **no_agent**） | `raw/articles/groundapi/<D>_*.md` 7 主题 digest；stdout 本地 | 财联社/东财快讯、GroundAPI、Ollama 归纳；旧新闻 agent job 已暂停 |
+| **08:35** | `national_team_updater.py --verify` | 份额新鲜度/缺口/核心池 8/8 日志；失败 exit 2 | `etf_share`、`etf_daily`、`sw_index_daily` 交易日历 |
+| **09:15** | `policy-signal app.run preflight` | 源探活日志；无 TG | 7 个官方直抓源 |
+| **09:17** | `refresh_t1_shares.py`（T+1 复核） | 修订/切日提示 TG；`etf_share_ingest`、`etf_share`、`nt_shares_szse.json` | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存、晚间价格基准 |
+| **09:20** | `preopen_discipline.py` | **盘前纪律卡 TG**（仓位/持仓/出场/预案） | 最新 V6 JSON、`policy/latest.json`、`data/ledger.json`、`data/account.json`、腾讯实时 |
+| **09:20** | `intraday_monitor_bot.py`（launchd） | 预案触发 TG、15:00 收工总结、`intraday_monitor_<D>.log` | 腾讯/新浪指数实时、预案规则；30 秒轮询至 15:00；普通模式（12-04 起） |
+
+## 三、盘中：政策卡 + 国家队/主力资金代理 + 风险预案
+
+| 时间 | 任务 | 产物/推送 | 依赖的数据/源 |
+|---|---|---|---|
+| **09:45** | policy intraday `0945` | 政策卡（**仅新 L1/L2**） | 政策 DB/事件、官方/转载源 |
+| **10:01 / 10:31 / 11:01 / 11:31 / 13:31 / 14:01 / 14:31 / 15:01** | `national_team_intraday.py` | **每半小时一条主力资金代理更新（8 条/日）**；方向变化加 🚨；11:30/15:00 标注「午间/收盘」；`state`、`snapshots.jsonl` | 腾讯 8+3 ETF 实时/m30 20日基线、IOPV、价格/VWAP、成交额；东财分钟流不可用时标注“价量代理” |
+| **10:30 / 11:30 / 13:30 / 14:30 / 15:30** | policy intraday `1030/1130/1330/1430/1530` | 政策卡（**仅新 L1/L2**） | 政策 DB/事件、官方/转载源 |
+| **15:00** | `intraday_monitor_bot` 收工 | 收工总结 TG | 当日指数、预案状态 |
+
+> 盘中代理 cron 的 13:01 / 15:31 由脚本跳过；有效时点是上表 8 个。
+> 11:30/15:00 只是 8 个时点中的两个（标注「午间/收盘」）；**每个时点都推送**，方向变化加 🚨。2026-12-04 起自动。
+
+## 四、盘后/晚间：政策、晚报、复盘、补抓、T+1
+
+| 时间 | 任务 | 产物/推送 | 依赖的数据/源 |
+|---|---|---|---|
+| **15:30** | policy intraday `1530` | 政策卡（仅新） | 政策 DB/事件 |
+| **17:30** | policy EOD `--no-push` | `policy/latest.json`、政策页面、`daily_state`/`verdicts`；**不单独推 TG** | 官方/转载源、政策 DB、市场数据 |
+| **18:30** | `run_quant_ratio.sh quant` + `dashboard_evening_summary.py` | **一条「投资晚报（收盘复盘）」**：①今日盘面 ②盘中主力资金代理 ③早间计划 vs 实际 ④今日政策/要闻 ⑤明日关注；`quant_data.json`、`dashboard_investment.html`、`history/`、git/Pages | 18:30 collect（东财/ETF/新闻）、`policy/latest.json`、最新 V6 JSON（前一日）、腾讯指数、`national_team_intraday` state/snapshots、`intraday_monitor_<D>.log`、news digest；`QUANT_NO_PUSH=1` |
+| **20:00–23:59** | journal daemon `maybe_scheduled` | 复盘提醒 TG（幂等） | `reminder_state.json`、records、TG；20:00 cron 已删，daemon 独立负责 |
+| **21:30** | `backfill_quant_flow.py` | 主力资金补抓/看板数据更新 | 东财主力流、`quant_data.json`；已有数据零成本退出 |
+| **22:17** | `refresh_t1_shares.py`（T+1 初抓） | 沪深 ETF 份额、`etf_share_ingest`、`nt_shares_szse.json`、看板更新/信号 | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存；写入趋势库 D 日份额，次日 09:17 复核 |
+
+## 五、周期任务
+
+| 周期 | 时间 | 任务 | 产物/依赖 |
+|---|---|---|---|
+| 周一至周六 | **09:17 / 22:17** | T+1 份额初抓/复核 | 同上；周六可能零成本 |
+| 每日 | **08:30** | 新闻 no_agent | 同上；周末也跑 |
+| 每日 | **18:30** | 投资晚报 | 同上；周末脚本可能用最近交易日数据 |
+| 每周六 | **09:00** | policy weekly | 政策周报 |
+| 每月1日 | **03:00** | policy selfcheck | 18 项自检 |
+| 每 7 天（mtime≥7d） | 02:45 管道内 | V6 模型重训 | 模型 pkl、V4/V5 |
+
+## 六、已暂停 / 已删除
+
+| 任务 | 状态 | 替代 |
+|---|---|---|
+| Hermes 盘中主力心跳 `eea00a2f0fc4`（10/11/14/15） | **paused** | 每半小时主力资金代理更新（8 条/日，方向变化加 🚨） |
+| Hermes 18:30 看板 agent `a1b2c3d4e5f6` | **paused** | 系统 cron + `dashboard_evening_summary.py` |
+| Hermes 新闻 agent `a4d70e50199b` | **paused** | `news_daily.sh` no_agent |
+| 复盘 20:00 cron | **已删** | journal daemon `maybe_scheduled` |
+| 17:40 政策看板重渲染 | **已删** | 18:30 晚报/看板统一渲染 |
+| 周日 `v6_weekly_retrain` cron | **已删** | 02:45 管道按 mtime 周度重训 |
+| 旧「晚报 7 段盒子」 | **已改版** | 收盘复盘（今日实际 + 盘中主力代理 + 计划vs实际） |
+
+## 七、数据依赖主链
+
+```
+Tushare/AKShare/东财 ──> 00:10 data_refresh ──> stock_daily / etf_share / V4-V5
+                                                   ├─> 02:45 V6 日报/国家队雷达
+                                                   └─> 18:30 晚报/看板
+
+SSE/SZSE 交易所份额 ──> 22:17 初抓 + 09:17 复核 ──> etf_share / etf_share_ingest
+                                                   └─> 次日 02:45 V6 国家队 asof
+
+腾讯实时/m30 ──> 09:20 盘中 bot / 10:01-15:01 主力资金代理 / 18:30 今日盘面
+政策官方+转载 ──> 09:45-15:30 盘中卡 / 17:30 EOD ──> policy/latest.json ──> 18:30 晚报
+财联社/东财/GroundAPI/Ollama ──> 08:30 新闻 digest ──> 18:30 晚报「今日要闻」
+复盘 records/ledger/account ──> 07:15 sync / 09:20 盘前卡 / 20:00 提醒
+```
+
+## 八、当前已知边界
+
+- **东财全市场主力流**：18:30 日频与盘中分钟接口当前均可能空响应/断连；盘中“主力资金代理”是 ETF 池价量代理，不是东财“主力净流入”。
+- **18:30 全宽基 ETF 净申购**：沪市 T+1，18:30 仍可能显示 `—（缺沪市）`；22:17 T+1 初抓后补齐。
+- **V6 时效**：当日 V6 在次日 02:45 生成；18:30 晚报里的 V6 只作为“早间计划参考”。
+- **盘中主力资金代理**：每半小时 8 条（10:01/10:31/11:01/11:31/13:31/14:01/14:31/15:01），2026-12-04 起自动；今天 15:01 已手动补发一条。

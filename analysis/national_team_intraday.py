@@ -311,18 +311,32 @@ def _pct(v) -> str:
     return f"{v:+.2f}%" if isinstance(v, (int, float)) else "—"
 
 
-def build_summary(result: dict, confirmed: str) -> str:
-    """收盘/手动总结：即使 NORMAL 也让用户看到盘中主力资金代理的方向。"""
+def build_summary(result: dict, confirmed: str, changed: bool = False) -> str:
+    """盘中每半小时更新：方向 + 广度 + 价量指标；方向变化加 🚨。"""
     m = result.get("metrics") or {}
     label = MAIN_LABEL.get(confirmed, confirmed)
-    return "\n".join([
-        f"📈 <b>盘中主力资金代理</b> | {result.get('date','')} {result.get('label','')}",
+    slot = {"1000": "10:00", "1030": "10:30", "1100": "11:00",
+            "1130": "午间 11:30", "1330": "13:30", "1400": "14:00",
+            "1430": "14:30", "1500": "收盘 15:00"}.get(
+                str(result.get("label")), str(result.get("label", "")))
+    head = "🚨 <b>方向变化</b> | " if changed else ""
+    lines = [
+        f"{head}📈 <b>盘中主力资金代理</b> | {result.get('date','')} {slot}",
         f"方向：<b>{label}</b>（核心池异常放量 {m.get('breadth', 0)}/{len(CORE_POOL)}）",
         f"中位倍数 {(m.get('median_ratio') or 0):.1f}x | 价格/VWAP {_pct(m.get('median_pvw'))}"
         f" | 溢价 {_pct(m.get('median_premium'))} | 涨跌 {_pct(m.get('median_chg'))}",
-        "⚠️ 价量代理（ETF 成交额/价格vs VWAP/溢价/广度），不是订单流或份额净申赎；"
-        "东财分钟资金流不可用时以此为准",
-    ])
+    ]
+    if confirmed in ("SUSPECTED_SUPPORT", "SUSPECTED_PRESSURE", "ABNORMAL"):
+        top = sorted([r for r in result.get("core", []) if not r.get("missing")],
+                     key=lambda r: -(r.get("ratio") or 0))[:4]
+        detail = " · ".join(
+            f"{html.escape(str(r.get('name')))} {r.get('ratio'):.1f}x"
+            for r in top if r.get("ratio"))
+        if detail:
+            lines.insert(2, f"核心异常：{detail}")
+    lines.append("⚠️ 价量代理（ETF 成交额/价格vs VWAP/溢价/广度），"
+                 "不是订单流或份额净申赎；东财分钟资金流不可用时以此为准")
+    return "\n".join(lines)
 
 
 def _median(vals: list[float]) -> float | None:
@@ -620,33 +634,19 @@ def main() -> int:
         confirmed = state["confirmed"]
         state["data_fail_streak"] = 0
 
-    # 是否推送：confirmed 变化；初始 NORMAL 不推
+    # 2026-12-03: 盘中每半小时一条（8 个有效时点），不再只在状态变化时推。
+    # 方向变化时消息加 🚨 前缀；正常日也照常播报方向/广度/价量指标。
+    changed = (confirmed != state.get("last_pushed")
+               and state.get("last_pushed") is not None)
     should_push = (
         not data_insufficient
-        and confirmed != state.get("last_pushed")
-        and confirmed in ("SUSPECTED_SUPPORT", "SUSPECTED_PRESSURE",
-                          "ABNORMAL", "NORMAL")
-        and not (confirmed == "NORMAL" and state.get("last_pushed") in (None, "NORMAL"))
         and int(state.get("push_count", 0)) < MAX_PUSH_PER_DAY
     )
-    msg = build_message(result, confirmed, state["streak"], previous_confirmed) if should_push else None
-
-    # 2026-12-03: 11:30 午间 + 15:00 收盘，若无状态变化也各推一条主力资金代理总结
-    #（正常日不再静默；不是 10/11/14/15 心跳，只有两个固定时点）。
-    summary_slot = f"{today}|{label}"
-    summary_msg = None
-    if (label in ("1130", "1500") and not should_push and not data_insufficient
-            and not args.dry_run and not args.no_push
-            and state.get("last_summary_slot") != summary_slot):
-        summary_msg = build_summary(result, confirmed)
+    msg = build_summary(result, confirmed, changed=changed) if should_push else None
 
     if args.print_msg and msg:
         print("\n" + "═" * 20 + " 推送预览 " + "═" * 20)
         print(msg)
-        print("═" * 56 + "\n")
-    if args.print_msg and summary_msg:
-        print("\n" + "═" * 20 + " 总结预览 " + "═" * 20)
-        print(summary_msg)
         print("═" * 56 + "\n")
 
     logger.info("代理 %s | 原始=%s 确认=%s streak=%d | 广度=%d/8 中位倍数=%s 中位溢价=%s",
@@ -672,20 +672,10 @@ def main() -> int:
         if push_telegram(msg):
             state["last_pushed"] = confirmed
             state["last_pushed_at"] = now.isoformat(timespec="seconds")
-            state["last_summary_date"] = today   # 状态消息已覆盖当日
-            state["last_summary_slot"] = summary_slot
             state["push_count"] = int(state.get("push_count", 0)) + 1
             logger.info("📢 已推送: %s", confirmed)
         else:
-            logger.error("❌ 推送失败，保留 last_pushed 以便下轮重试")
-    elif summary_msg and not args.no_push:
-        if push_telegram(summary_msg):
-            state["last_summary_date"] = today
-            state["last_summary_slot"] = summary_slot
-            state["push_count"] = int(state.get("push_count", 0)) + 1
-            logger.info("📈 盘中主力资金代理总结已推送")
-        else:
-            logger.error("❌ 盘中主力资金代理总结推送失败")
+            logger.error("❌ 推送失败，下轮重试")
     save_state(state)
     return 0
 
