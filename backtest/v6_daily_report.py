@@ -1385,7 +1385,7 @@ function filterIndustry() {{
         _heat_txt = ""
         if _heat.get("heat") is not None:
             _heat_txt = (f'<br>🔥 过热复合分：<b>{_heat.get("heat", 0):.1f}/100</b>'
-                         f'（{_esc(_heat.get("label", ""))}；≥80 为过热观察）')
+                         f'（{_esc(_heat.get("label", ""))}；≥80 为过热观察；仅预警）')
         _crowd_txt = ""
         if _crowd.get("status"):
             _crowd_txt = (f'<br>🚦 资金同向流入（观察）：<b>{_esc(_crowd.get("status"))}</b>'
@@ -1923,7 +1923,7 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
     except Exception:
         _heat = {}
     if _heat.get("heat") is not None:
-        lines.append(f"🔥 过热复合分: {_heat.get('heat', 0):.0f}/100（{_heat.get('label', '—')}；≥80 过热观察）")
+        lines.append(f"🔥 过热复合分: {_heat.get('heat', 0):.0f}/100（{_heat.get('label', '—')}；≥80 过热观察；仅预警）")
     if _crowd.get("status"):
         _ci = "⚠️" if _crowd.get("watch") else "🚦"
         lines.append(
