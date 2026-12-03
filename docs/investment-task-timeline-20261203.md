@@ -23,6 +23,7 @@
 | **09:17** | `refresh_t1_shares.py`（T+1 复核） | 修订/切日提示 TG；`etf_share_ingest`、`etf_share`、`nt_shares_szse.json` | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存、晚间价格基准 |
 | **09:20** | `preopen_discipline.py` | **盘前纪律卡 TG**（仓位/持仓/出场/预案 + 两融环境；T 日未就绪只报 asof、不降级） | 最新 V6 JSON、`policy/latest.json`、`data/ledger.json`、`data/account.json`、腾讯实时、`margin_cache` |
 | **09:20** | `intraday_monitor_bot.py`（launchd） | 预案触发 TG、15:00 收工总结、`intraday_monitor_<D>.log` | 腾讯/新浪指数实时、预案规则；30 秒轮询至 15:00；普通模式（12-04 起） |
+| **08:10 / 18:20** | `data/refresh_broad_inputs.py` | 幂等补齐 88 只全宽基 ETF 份额/行情 + 全市场主力流；供 P3/拥挤信号；缺最新已完成交易日 exit 2 | Tushare `fund_share`/`fund_daily`/`moneyflow`（2015+，回看10日） |
 | **08:05 / 08:35 / 09:05** | `refresh_margin.py`（T+1 两融刷新） | 抓 T 日两融（最新完整日必须==看板数据日 D）→ 刷新看板 ⑩ + 行业流向 + 重渲染/发布；**未就绪 exit 2，不降级** | Tushare `margin_detail`（交易所/东财/中证数据 T 日晚间实测均只有 T-1）；`margin_cache` |
 | **08:50** | `dashboard_health.py --phase preopen` | **开盘前自检 TG（仅异常）**：V6 02:45、要闻 08:30 是否产出（过了点无自动重试）；09:17 能救的份额/主力只降级提示 | V6 摘要、`news_digest`、`quant_data.json`；在 09:17 T+1 复核之前 |
 | **09:25** | `dashboard_health.py --phase morning` | **盘前复核 TG（仅异常）**：09:17 后仍缺沪市/主力/深市 → 必须在开盘前人工处理 | `quant_data.json`、`dashboard_investment.html`、`verify_quant.py`；09:17 T+1 复核之后、09:30 开盘之前 |
@@ -45,7 +46,7 @@
 |---|---|---|---|
 | **15:30** | policy intraday `1530` | 政策卡（仅新） | 政策 DB/事件 |
 | **17:30** | policy EOD `--no-push` | `policy/latest.json`、政策页面、`daily_state`/`verdicts`；**不单独推 TG** | 官方/转载源、政策 DB、市场数据 |
-| **18:30** | `run_quant_ratio.sh quant` + `dashboard_evening_summary.py` | **一条「投资晚报（收盘复盘）」**：①今日盘面 ②盘中主力资金代理 ③早间计划 vs 实际 ④今日政策/要闻 ⑤明日关注；`quant_data.json`、`dashboard_investment.html`、`history/`、git/Pages；**刷新链内联 `dashboard_health.py --phase evening`（异常才推）** | 18:30 collect（东财/Tushare 回退/ETF/新闻/两融）、`policy/latest.json`、最新 V6 JSON（前一日）、腾讯指数、`national_team_intraday` state/snapshots、`intraday_monitor_<D>.log`、news digest；`QUANT_NO_PUSH=1` |
+| **18:30** | `run_quant_ratio.sh quant`（含资金拥挤度） + `dashboard_evening_summary.py` | **一条「投资晚报（收盘复盘）」**：①今日盘面 ②盘中主力资金代理 ③早间计划 vs 实际 ④今日政策/要闻 ⑤明日关注；`quant_data.json`、`dashboard_investment.html`、`history/`、git/Pages；**刷新链内联 `dashboard_health.py --phase evening`（异常才推）** | 18:30 collect（东财/Tushare 回退/ETF/新闻/两融）、`policy/latest.json`、最新 V6 JSON（前一日）、腾讯指数、`national_team_intraday` state/snapshots、`intraday_monitor_<D>.log`、news digest；`QUANT_NO_PUSH=1` |
 | **20:00–23:59** | journal daemon `maybe_scheduled` | 复盘提醒 TG（幂等） | `reminder_state.json`、records、TG；20:00 cron 已删，daemon 独立负责 |
 | **21:30** | `backfill_quant_flow.py` | 主力资金补抓/看板数据更新；**内联 `dashboard_health.py --phase backfill`（仍缺才推）** | 东财主力流 → Tushare 同口径回退、`quant_data.json`；已有数据零成本退出 |
 | **22:17** | `refresh_t1_shares.py`（T+1 初抓） | 沪深 ETF 份额、`etf_share_ingest`、`nt_shares_szse.json`、看板更新/信号 | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存；写入趋势库 D 日份额，次日 09:17 复核 |
