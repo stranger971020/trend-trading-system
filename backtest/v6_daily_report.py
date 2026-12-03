@@ -712,7 +712,7 @@ def _leverage_watch(asof_date):
                 "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye,0)) "
                 "FROM margin_cache WHERE trade_date<=? "
                 "GROUP BY trade_date HAVING COUNT(*)>=4000 "
-                "ORDER BY trade_date DESC LIMIT 66", (asof_date,)).fetchall()
+                "ORDER BY trade_date DESC LIMIT 260", (asof_date,)).fetchall()
         finally:
             conn.close()
         if len(rows) < 6:
@@ -721,15 +721,18 @@ def _leverage_watch(asof_date):
         tot = [(r[1] + r[2]) / 1e8 for r in rows]
         chg5 = (tot[-1] / tot[-6] - 1) * 100
         hist = [(tot[i] / tot[i - 5] - 1) * 100 for i in range(5, len(tot) - 1)]
+        win = hist[-120:] if len(hist) >= 120 else hist
         z = None
-        if len(hist) >= 20:
-            mu = sum(hist) / len(hist)
-            sd = (sum((x - mu) ** 2 for x in hist) / len(hist)) ** 0.5
+        if len(win) >= 20:
+            mu = sum(win) / len(win)
+            sd = (sum((x - mu) ** 2 for x in win) / len(win)) ** 0.5
             z = (chg5 - mu) / sd if sd else None
         regime = ("杠杆加速" if (z is not None and z >= 2)
                   else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
+        pct250 = round(sum(1 for x in tot[-251:-1] if x <= tot[-1]) / len(tot[-251:-1]) * 100, 0) if len(tot) >= 120 else None
         return {"asof": rows[-1][0], "chg_5d_pct": round(chg5, 2),
-                "z": round(z, 2) if z is not None else None, "regime": regime}
+                "z": round(z, 2) if z is not None else None, "regime": regime,
+                "pct_250d": pct250}
     except Exception:  # noqa: BLE001
         return None
 
@@ -975,7 +978,7 @@ def generate_html(report_date, next_date, feat_date, price_date, model_ver, temp
         if _lw.get("regime") in ("杠杆加速", "去杠杆压力"):
             lev_watch_txt = (f"<br>📈 杠杆观察（不计分）：<b>{_esc(_lw.get('regime'))}</b>"
                              f"（两融5日{_lw.get('chg_5d_pct', 0):+.2f}%，z={_lw.get('z', '—')}，"
-                             f"asof {_esc(_lw.get('asof'))}）")
+                             f"250日分位{_lw.get('pct_250d', '—')}%，asof {_esc(_lw.get('asof'))}）")
         risk_html = f"""
     <div class="section">
       <div class="section-title">📊 大盘技术风险 <span style="font-weight:400;color:#94a3b8">(Index Risk Gauge)</span></div>
@@ -1399,8 +1402,8 @@ function filterIndustry() {{
         ▸ 沪深300 <b>{_idx.get('close', '—')}</b> | 60日区间 {(_pos if _pos is not None else '—')}% ({_zone}) | 5日 {_idx.get('chg_5d_pct', '—')}%<br>
         ▸ 两融余额 <b>{_mg.get('rzrqye_latest_yi', _mg.get('rzye_latest_yi', '—'))}</b>亿
         （融资{_mg.get('rzye_latest_yi', '—')}+融券{_mg.get('rqye_latest_yi', '—')}）
-        | 5日{_mg_trend}({_mg_chg:+.2f}%) | {_mg.get('leverage_regime', '—')}
-        (z={_mg.get('chg_5d_z', '—')}, 60日分位{_mg.get('pct_60d', '—')}%)
+        | 5日{_mg_trend}({_mg_chg:+.2f}%) | {_mg.get('level_state', _mg.get('leverage_regime', '—'))}
+        (z={_mg.get('chg_5d_z', '—')}, 250日分位{_mg.get('pct_250d', '—')}%)
         | asof {_mg.get('asof_date', '—')}
       </div>
     </div>"""

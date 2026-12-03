@@ -62,10 +62,19 @@ def main(argv=None) -> int:
     done = 0
     t0 = time.time()
     for i, d in enumerate(todo, 1):
-        try:
-            df = pro.margin_detail(trade_date=d)
-        except Exception as e:  # noqa: BLE001
-            print(f"[{i}/{len(todo)}] {d} ERR {type(e).__name__}: {str(e)[:90]}")
+        df = None
+        for attempt in range(3):
+            try:
+                df = pro.margin_detail(trade_date=d)
+                break
+            except Exception as e:  # noqa: BLE001
+                if "频率超限" in str(e) and attempt < 2:
+                    print(f"[{i}/{len(todo)}] {d} 限频，等待 61s 重试…")
+                    time.sleep(61)
+                    continue
+                print(f"[{i}/{len(todo)}] {d} ERR {type(e).__name__}: {str(e)[:90]}")
+                break
+        if df is None:
             continue
         if df is None or df.empty:
             print(f"[{i}/{len(todo)}] {d} 无数据（非交易日/未发布）")
@@ -82,7 +91,7 @@ def main(argv=None) -> int:
         if i % 20 == 0 or i == len(todo):
             print(f"[{i}/{len(todo)}] {d} {len(rows)} 行 · "
                   f"累计 {done} 天 · {time.time() - t0:.0f}s")
-        time.sleep(0.05)
+        time.sleep(0.35)
 
     total = conn.execute("SELECT COUNT(*), COUNT(DISTINCT trade_date) "
                          "FROM margin_cache").fetchone()

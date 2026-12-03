@@ -187,7 +187,7 @@ def _margin_context(conn, asof_date: str):
         "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye, 0)), COUNT(*) "
         "FROM margin_cache WHERE trade_date<=? "
         "GROUP BY trade_date HAVING COUNT(*)>=4000 "
-        "ORDER BY trade_date DESC LIMIT 66", (asof_date,)
+        "ORDER BY trade_date DESC LIMIT 260", (asof_date,)
     ).fetchall()
     if len(rows) < 6:
         return None
@@ -199,10 +199,11 @@ def _margin_context(conn, asof_date: str):
     chg_5d_total = chg_5d
     # 5 日变化的 z-score（用前 60 个同日距变化做基线）→ 杠杆加速/去化
     hist = [(tot[i] / tot[i - 5] - 1) * 100 for i in range(5, len(tot) - 1)]
+    win = hist[-120:] if len(hist) >= 120 else hist
     z = None
-    if len(hist) >= 20:
-        mu = sum(hist) / len(hist)
-        sd = (sum((x - mu) ** 2 for x in hist) / len(hist)) ** 0.5
+    if len(win) >= 20:
+        mu = sum(win) / len(win)
+        sd = (sum((x - mu) ** 2 for x in win) / len(win)) ** 0.5
         if sd:
             z = round((chg_5d - mu) / sd, 2)
     pct = None
@@ -210,8 +211,23 @@ def _margin_context(conn, asof_date: str):
         base = tot[-61:-1] if len(tot) >= 61 else tot[:-1]
         if base:
             pct = round(sum(1 for x in base if x <= tot[-1]) / len(base) * 100, 0)
+    pct250 = None
+    if len(tot) >= 120:
+        b250 = tot[-251:-1] if len(tot) >= 251 else tot[:-1]
+        if b250:
+            pct250 = round(sum(1 for x in b250 if x <= tot[-1]) / len(b250) * 100, 0)
     regime = ("杠杆加速" if (z is not None and z >= 2)
               else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
+    if pct250 is not None and pct250 <= 10:
+        level_state, warning = "低位（过冷）", "过冷：未来20日反弹概率高于基准"
+    elif z is not None and z >= 2:
+        level_state, warning = "加速（过热警戒）", "过热警戒：短期回撤概率抬升"
+    elif z is not None and z <= -2:
+        level_state, warning = "快速去杠杆", "去杠杆：波动放大"
+    elif pct250 is not None and pct250 >= 90:
+        level_state, warning = "高位", "高位：不单独预示下跌"
+    else:
+        level_state, warning = "中性", "正常"
     return {
         "asof_date": rows[-1][0],
         "rzye_latest_yi": round(rz[-1] / 1e8, 0),          # 融资余额（元→亿）
@@ -221,7 +237,10 @@ def _margin_context(conn, asof_date: str):
         "chg_5d_pct_total": round(chg_5d_total, 2),
         "chg_5d_z": z,
         "pct_60d": pct,
+        "pct_250d": pct250,
         "leverage_regime": regime,
+        "level_state": level_state,
+        "extreme_warning": warning,
     }
 
 
@@ -464,8 +483,8 @@ def render_card(result: dict) -> str:
             f"▸ 两融余额 {mg.get('rzrqye_latest_yi', mg['rzye_latest_yi']):.0f}亿"
             f"（融资{mg['rzye_latest_yi']:.0f}+融券{mg.get('rqye_latest_yi', 0):.0f}）"
             f" | 5日{trend}({chg:+.2f}%)"
-            f" | {mg.get('leverage_regime', '—')}"
-            f"(z={mg.get('chg_5d_z', '—')}, 60日分位{mg.get('pct_60d', '—')}%)"
+            f" | {mg.get('level_state', mg.get('leverage_regime', '—'))}"
+            f"(z={mg.get('chg_5d_z', '—')}, 250日分位{mg.get('pct_250d', '—')}%)"
             f" | asof {mg.get('asof_date', '—')}")
 
     return "\n".join(lines)
