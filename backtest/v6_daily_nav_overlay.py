@@ -89,14 +89,38 @@ def exposure(date: str, rule: str) -> float:
     return 1.0
 
 
+def daily_mult(day: str, rule: str, state: dict) -> float:
+    h = latest(day) or {}
+    heat = float(h.get("heat") or 0)
+    if rule == "all_half":
+        return 0.5 if heat >= 80 else (0.8 if heat >= 65 else 1.0)
+    if rule == "all_zero":
+        return 0.0 if heat >= 80 else (0.8 if heat >= 65 else 1.0)
+    if rule == "all_trim20":
+        return 0.8 if heat >= 80 else 1.0
+    if rule == "all_trim30":
+        return 0.7 if heat >= 80 else 1.0
+    if rule == "all_hyst50":
+        if heat >= 80:
+            state["derisk"] = True
+        elif heat < 65:
+            state["derisk"] = False
+        return 0.5 if state.get("derisk") else 1.0
+    return 1.0
+
+
 def simulate(cal, cohorts, crets, rule):
     nav = [1.0]
+    state = {}
     idx = {d: i for i, d in enumerate(cal)}
     active = []  # (entry, codes, exposure)
     for day in cal:
         # 清理到期 sleeve（持有满 5 日）
         active = [a for a in active if idx[day] - idx[a[0]] <= HOLD]
         weights = {e: SLEEVE * exp for e, _, exp in active}
+        if rule.startswith("all_"):
+            mult = daily_mult(day, rule, state)
+            weights = {e: w * mult for e, w in weights.items()}
         tot = sum(weights.values())
         scale = 1.0 / tot if tot > 1 else 1.0
         r = 0.0
@@ -137,7 +161,8 @@ def main(argv=None) -> int:
     base = metrics(simulate(cal, cohorts, crets, "base"))
     print(f"{'base':18} CAGR {base['cagr']*100:7.2f}% MDD {base['mdd']*100:7.2f}% "
           f"Sharpe {base['sharpe']:5.2f} vol {base['vol']*100:5.2f}%")
-    for rule in ("heat80_half", "heat80_zero", "heat75_half", "oversold_add12"):
+    for rule in ("heat80_half", "heat80_zero", "heat75_half", "oversold_add12",
+                 "all_half", "all_zero", "all_trim20", "all_trim30", "all_hyst50"):
         m = metrics(simulate(cal, cohorts, crets, rule))
         print(f"{rule:18} CAGR {m['cagr']*100:7.2f}% MDD {m['mdd']*100:7.2f}% "
               f"Sharpe {m['sharpe']:5.2f} vol {m['vol']*100:5.2f}% | "
