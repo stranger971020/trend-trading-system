@@ -1320,7 +1320,8 @@ function filterIndustry() {{
         _mg = _t.get("l3_margin_context") or {}
         _pos = _idx.get("pos_in_60d_range_pct")
         _zone = "低位区" if (_pos is not None and _pos < 30) else ("高位区" if (_pos is not None and _pos > 70) else "中位区")
-        _mg_trend = "升" if (_mg.get("chg_5d_pct", 0) > 0.5) else ("降" if (_mg.get("chg_5d_pct", 0) < -0.5) else "平")
+        _mg_chg = _mg.get("chg_5d_pct_total", _mg.get("chg_5d_pct", 0))
+        _mg_trend = "升" if _mg_chg > 0.5 else ("降" if _mg_chg < -0.5 else "平")
         _rc = _flow.get("rotate_check") or {}
         _rc_line = ""
         if _rc.get("core_out_amt_wan"):
@@ -1351,7 +1352,9 @@ function filterIndustry() {{
         ▸ 行业ETF对冲申购≥3日: <b>{('、'.join(_sec_in)) if _sec_in else '无'}</b>（有→调仓特征, 非离场）<br>
         {_rc_line}
         ▸ 沪深300 <b>{_idx.get('close', '—')}</b> | 60日区间 {(_pos if _pos is not None else '—')}% ({_zone}) | 5日 {_idx.get('chg_5d_pct', '—')}%<br>
-        ▸ 融资余额 <b>{_mg.get('rzye_latest_yi', '—')}</b>亿 | 5日{_mg_trend}({_mg.get('chg_5d_pct', '—')}%)
+        ▸ 两融余额 <b>{_mg.get('rzrqye_latest_yi', _mg.get('rzye_latest_yi', '—'))}</b>亿
+        （融资{_mg.get('rzye_latest_yi', '—')}+融券{_mg.get('rqye_latest_yi', '—')}）
+        | 5日{_mg_trend}({_mg_chg:+.2f}%) | asof {_mg.get('asof_date', '—')}
       </div>
     </div>"""
 

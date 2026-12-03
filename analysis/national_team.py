@@ -178,18 +178,31 @@ def _index_context(conn, asof_date: str):
 
 
 def _margin_context(conn, asof_date: str):
-    """全市场融资余额趋势(复用 margin_cache, 不取数)。"""
+    """全市场两融趋势（复用 margin_cache，不取数）。
+
+    2026-12-03 修复：只用「覆盖 >=4000 只」的完整日，避免 11-20 这类半截数据
+    把 5 日变化算成 +95%；同时给出融资/融券/两融合计与 asof_date。
+    """
     rows = conn.execute(
-        "SELECT trade_date, SUM(rzye) FROM margin_cache WHERE trade_date<=? "
-        "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 11", (asof_date,)
+        "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye, 0)), COUNT(*) "
+        "FROM margin_cache WHERE trade_date<=? "
+        "GROUP BY trade_date HAVING COUNT(*)>=4000 "
+        "ORDER BY trade_date DESC LIMIT 11", (asof_date,)
     ).fetchall()
     if len(rows) < 6:
         return None
-    tot = [t for _, t in reversed(rows)]
-    chg_5d = (tot[-1] / tot[-6] - 1) * 100
+    rows = list(reversed(rows))
+    rz = [r[1] for r in rows]
+    rq = [r[2] for r in rows]
+    chg_5d = (rz[-1] / rz[-6] - 1) * 100
+    chg_5d_total = ((rz[-1] + rq[-1]) / (rz[-6] + rq[-6]) - 1) * 100
     return {
-        "rzye_latest_yi": round(tot[-1] / 1e8, 0),   # rzye单位: 元 → 亿
-        "chg_5d_pct": round(chg_5d, 2),
+        "asof_date": rows[-1][0],
+        "rzye_latest_yi": round(rz[-1] / 1e8, 0),          # 融资余额（元→亿）
+        "rqye_latest_yi": round(rq[-1] / 1e8, 0),          # 融券余额
+        "rzrqye_latest_yi": round((rz[-1] + rq[-1]) / 1e8, 0),  # 两融合计
+        "chg_5d_pct": round(chg_5d, 2),                    # 融资余额 5 日变化（兼容）
+        "chg_5d_pct_total": round(chg_5d_total, 2),        # 两融合计 5 日变化
     }
 
 
@@ -426,8 +439,12 @@ def render_card(result: dict) -> str:
 
     mg = result.get("l3_margin_context") or {}
     if mg:
-        trend = "升" if mg["chg_5d_pct"] > 0.5 else ("降" if mg["chg_5d_pct"] < -0.5 else "平")
-        lines.append(f"▸ 融资余额 {mg['rzye_latest_yi']:.0f}亿 | 5日{trend}({mg['chg_5d_pct']:+.2f}%)")
+        chg = mg.get("chg_5d_pct_total", mg.get("chg_5d_pct"))
+        trend = "升" if chg > 0.5 else ("降" if chg < -0.5 else "平")
+        lines.append(
+            f"▸ 两融余额 {mg.get('rzrqye_latest_yi', mg['rzye_latest_yi']):.0f}亿"
+            f"（融资{mg['rzye_latest_yi']:.0f}+融券{mg.get('rqye_latest_yi', 0):.0f}）"
+            f" | 5日{trend}({chg:+.2f}%) | asof {mg.get('asof_date', '—')}")
 
     return "\n".join(lines)
 

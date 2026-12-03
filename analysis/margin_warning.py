@@ -30,53 +30,82 @@ CREATE TABLE IF NOT EXISTS margin_cache (
     ts_code    TEXT NOT NULL,
     rzye       REAL,
     rzmre      REAL,
+    rqye       REAL,
     PRIMARY KEY (trade_date, ts_code)
 );
 """
+
+MIN_FULL_ROWS = 4000   # 全市场约 4490 只；低于此视为当日抓取不完整
 
 
 def _init_table():
     conn = sqlite3.connect(DB_PATH)
     conn.execute(CREATE_MARGIN_TABLE)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(margin_cache)")}
+    if "rqye" not in cols:          # 2026-12-03: 补融券余额，支持两融合计
+        conn.execute("ALTER TABLE margin_cache ADD COLUMN rqye REAL")
     conn.commit()
     conn.close()
 
 
-def fetch_today_margin() -> bool:
-    """拉取今日（最新交易日）全市场融资数据。"""
+def fetch_today_margin(days: int = 30) -> bool:
+    """回补最近 N 天缺失/不完整的全市场两融数据（幂等）。
+
+    2026-12-03 修复：原逻辑找到任意一天已有 >100 行就 return True，
+    导致 12-02 等缺口永远不会补；11-20 只写入 2019/4491 行也未被识别，
+    「5日变化」拿半覆盖日做分母，V6 里出现 +95.12% 的假趋势。
+    现在逐日检查覆盖度，<4000 行就重抓并整日替换；顺带写入 rqye（融券余额）。
+    """
     _init_table()
     conn = sqlite3.connect(DB_PATH)
-    pro = ts.pro_api(TUSHARE_TOKEN)
+    try:
+        pro = ts.pro_api(TUSHARE_TOKEN)
+        now = datetime.now(timezone(timedelta(hours=BEIJING_TZ_OFFSET)))
+        start = now - timedelta(days=days)
+        have = {d: (n, null_rq) for d, n, null_rq in conn.execute(
+            "SELECT trade_date, COUNT(*), "
+            "SUM(CASE WHEN rqye IS NULL THEN 1 ELSE 0 END) "
+            "FROM margin_cache WHERE trade_date>=? GROUP BY trade_date",
+            (start.strftime("%Y%m%d"),))}
+        targets = []
+        d = now.date()
+        while d >= start.date():
+            if d.weekday() < 5:
+                ds = d.strftime("%Y%m%d")
+                n, null_rq = have.get(ds, (0, 0))
+                if n < MIN_FULL_ROWS or null_rq > 100:
+                    targets.append(ds)
+            d -= timedelta(days=1)
 
-    beijing_now = datetime.now(timezone(timedelta(hours=BEIJING_TZ_OFFSET)))
-    for attempt in range(3):
-        trade_date = (beijing_now - timedelta(days=attempt)).strftime("%Y%m%d")
+        filled = 0
+        for trade_date in targets:
+            try:
+                df = pro.margin_detail(trade_date=trade_date)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("margin_detail %s 失败: %s", trade_date, e)
+                time.sleep(1)
+                continue
+            if df is None or df.empty:
+                continue
+            rows = [(str(r["trade_date"]), str(r["ts_code"]),
+                     r.get("rzye"), r.get("rzmre"), r.get("rqye"))
+                    for _, r in df.iterrows()]
+            # 整日替换：既补缺口，也修复半截数据
+            conn.execute("DELETE FROM margin_cache WHERE trade_date=?", (trade_date,))
+            conn.executemany(
+                "INSERT OR REPLACE INTO margin_cache "
+                "(trade_date, ts_code, rzye, rzmre, rqye) VALUES (?,?,?,?,?)", rows)
+            conn.commit()
+            filled += 1
+            logger.info("两融数据: %s → %d 条", trade_date, len(rows))
+            time.sleep(0.2)
 
-        # 检查是否已有
-        cur = conn.execute("SELECT COUNT(*) FROM margin_cache WHERE trade_date=?", (trade_date,))
-        if cur.fetchone()[0] > 100:
-            conn.close()
-            return True
-
-        try:
-            df = pro.margin_detail(trade_date=trade_date)
-            if df is not None and not df.empty:
-                for _, row in df.iterrows():
-                    conn.execute(
-                        "INSERT OR IGNORE INTO margin_cache VALUES (?,?,?,?)",
-                        (str(row["trade_date"]), str(row["ts_code"]),
-                         row.get("rzye", 0), row.get("rzmre", 0))
-                    )
-                conn.commit()
-                logger.info("融资数据: %s → %d 条", trade_date, len(df))
-                conn.close()
-                return True
-        except Exception as e:
-            logger.warning("margin_detail %s 失败: %s", trade_date, e)
-            time.sleep(1)
-
-    conn.close()
-    return False
+        total = conn.execute("SELECT COUNT(*) FROM margin_cache").fetchone()[0]
+        if filled:
+            logger.info("两融回补完成: %d 天（窗口 %d 天）", filled, days)
+        return total > 0
+    finally:
+        conn.close()
 
 
 def detect_margin_divergence(
