@@ -70,7 +70,20 @@ def cohort_returns(p, cohorts, cal):
     return out
 
 
-def simulate(cal, cohorts, crets, trim_frac=0.0, trim_days=1, restore=False):
+def index_breakdown() -> dict:
+    c = sqlite3.connect(config.DB_PATH)
+    df = pd.read_sql_query(
+        "SELECT trade_date, close FROM sw_index_daily WHERE ts_code='000300.SH' "
+        "ORDER BY trade_date", c)
+    c.close()
+    df["ma20"] = df.close.rolling(20).mean()
+    df["ret5"] = df.close.pct_change(5)
+    return {r.trade_date: (r.close < r.ma20 or (pd.notna(r.ret5) and r.ret5 < 0))
+            for r in df.itertuples()}
+
+
+def simulate(cal, cohorts, crets, trim_frac=0.0, trim_days=1, restore=False,
+             trigger_mode="heat"):
     idx = {d: i for i, d in enumerate(cal)}
     sleeves = []          # dict entry, exp, base, trim_left, step
     nav = [1.0]
@@ -99,7 +112,15 @@ def simulate(cal, cohorts, crets, trim_frac=0.0, trim_days=1, restore=False):
         heat = float(h.get("heat") or 0)
         if heat < 65:
             armed = True
-        if trim_frac > 0 and heat >= 80 and armed:
+        _trig = heat >= 80
+        if trigger_mode == "breakdown":
+            _trig = _trig and BREAKDOWN.get(day, False)
+        elif trigger_mode == "narrow":
+            _trig = (_trig and float(h.get("p_breadth") or 100) < 70
+                     and float(h.get("p_etf5") or 100) < 30)
+        elif trigger_mode == "breadth":
+            _trig = _trig and float(h.get("p_breadth") or 100) < 70
+        if trim_frac > 0 and _trig and armed:
             for s in sleeves:
                 s["trim_left"] = trim_days
             armed = False
@@ -119,9 +140,13 @@ def metrics(nav):
             "vol": rets.std() * np.sqrt(252)}
 
 
+BREAKDOWN = {}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--trades", default="backtest/v6_final_20260806.json")
+    ap.add_argument("--trigger", choices=("heat", "breakdown", "narrow", "breadth"), default="heat")
     args = ap.parse_args(argv)
     tr = load_trades(args.trades)
     p = price_panel(tr)
@@ -129,13 +154,15 @@ def main(argv=None):
     cohorts = {d: list(g.ts_code) for d, g in tr.groupby("trade_date")}
     crets = cohort_returns(p, cohorts, cal)
     print(f"{args.trades}: {len(tr)} 笔 / {len(cal)} 日")
-    base = metrics(simulate(cal, cohorts, crets))
+    global BREAKDOWN
+    BREAKDOWN = index_breakdown()
+    base = metrics(simulate(cal, cohorts, crets, 0, 1, False, args.trigger))
     print(f"{'基线':18} CAGR {base['cagr']*100:7.2f}% MDD {base['mdd']*100:7.2f}% "
           f"Sharpe {base['sharpe']:5.2f}")
     for frac in (0.2, 0.3, 0.5):
         for days in (1, 3, 5):
             for restore in (False, True):
-                m = metrics(simulate(cal, cohorts, crets, frac, days, restore))
+                m = metrics(simulate(cal, cohorts, crets, frac, days, restore, args.trigger))
                 tag = f"{int(frac*100)}%/{days}日/{'补' if restore else '永久'}"
                 print(f"{tag:18} CAGR {m['cagr']*100:7.2f}% MDD {m['mdd']*100:7.2f}% "
                       f"Sharpe {m['sharpe']:5.2f} | ΔCAGR {(m['cagr']-base['cagr'])*100:+6.2f}pp "
