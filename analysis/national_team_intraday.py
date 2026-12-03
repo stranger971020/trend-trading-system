@@ -16,11 +16,12 @@ national_team_intraday.py — 国家队盘中活动代理（成交额 / 溢价 /
   · 成交额 = 量(手) × 100 × 均价；实测 m30 汇总与实时累计一致（510300: 17.913 vs 17.912 亿）
   · IOPV 校验：腾讯字段78 与上交所实时快照 / 深交所 netValue 一致（510300 4.1498）
 
-推送策略（避免心跳噪音）：
-  · 只在 confirmed 状态变化时推：NORMAL → 疑似活动，疑似活动 → NORMAL（消退），
-    方向变化（托市 ↔ 打压）也推；同日最多 8 条。
-  · 原始信号需连续 2 次（约 30 分钟）同向才确认；单次异常只记快照，不推送。
+推送策略（2026-12-03 改为每半小时一条）：
+  · 每个时点（10:00/10:30/11:00/11:30/13:30/14:00/14:30/15:00）各推一条，
+    共 8 条/日；方向变化加 🚨，不再只推状态变化。
+  · 原始信号需连续 2 次（约 30 分钟）同向才确认；单次异常只记快照。
   · 数据连续 3 次不足 → 推一条数据告警（当天一次）。
+  · 新浪 ETF 超大单排行作为交叉验证（仅覆盖上榜 ETF，不是全池/全市场合计）。
 
 用法：
   python3 analysis/national_team_intraday.py                # 盘中一次检查（cron 调用）
@@ -36,6 +37,12 @@ national_team_intraday.py — 国家队盘中活动代理（成交额 / 溢价 /
 #   · 方向 = 中位溢价/中位涨跌辅助判「疑似托市 / 疑似打压 / 方向不明」。
 #   · 状态机：连续 2 次确认；只在 confirmed 变化时推送，不推心跳。
 #   · 独立于 intraday/monitor.py 的全市场主力资金心跳，不混口径。
+# 2026-12-03 Claude: 每半小时推送 + 新浪超大单交叉验证
+#   · 推送从「仅状态变化」改为每个时点一条（8 条/日），方向变化仍加 🚨。
+#   · 新增 fetch_sina_main_flow(): 新浪 MoneyFlow 排行 r0_net top100 双向，
+#     过滤 8 核心池；只覆盖上榜 ETF，输出覆盖数，禁止当成全池合计。
+#     东财分钟/日频主力流当前空响应，新浪排行是零鉴权的真实净额补充。
+#   · state.last_sina_flow 保存上一时点，同口径 ETF 计算 30min Δ。
 ─────────────
 """
 from __future__ import annotations
@@ -158,6 +165,58 @@ def fetch_quotes(codes: list[str]) -> dict[str, dict]:
             "ts": vals[30],
         }
     return out
+
+
+def fetch_sina_main_flow() -> dict | None:
+    """新浪超大单排行（r0_net）→ 核心 ETF 的真实主力净额（排行覆盖）。
+
+    2026-12-03: 东财分钟/日频主力流在本网络空响应；新浪
+    `MoneyFlow.ssl_bkzj_ssggzj` 排行可免 Key 使用，且包含 ETF。
+    取 r0_net（超大单）top100 流入/流出，过滤 8 核心池；只覆盖上榜 ETF，
+    不是全池合计，也不是全市场合计。单位：亿元（当日累计）。
+    """
+    import urllib.parse
+    want = {c[:6]: (c, n) for c, n in CORE_POOL}
+    out: dict[str, dict] = {}
+    for asc in (0, 1):
+        try:
+            params = urllib.parse.urlencode(
+                {"page": 1, "num": 100, "sort": "r0_net", "asc": asc})
+            url = ("https://vip.stock.finance.sina.com.cn/quotes_service/"
+                   "api/json_v2.php/MoneyFlow.ssl_bkzj_ssggzj?" + params)
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://finance.sina.com.cn/"})
+            raw = urllib.request.urlopen(req, timeout=8).read().decode(
+                "utf-8", "replace")
+            rows = json.loads(raw)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("新浪主力流 asc=%s 失败: %s", asc, str(e)[:80])
+            continue
+        for row in rows:
+            code = str(row.get("symbol", ""))[2:]
+            if code not in want:
+                continue
+            try:
+                r0 = float(row.get("r0_net") or 0) / 1e8
+                total = float(row.get("netamount") or 0) / 1e8
+            except (TypeError, ValueError):
+                continue
+            out[code] = {
+                "code": code, "name": want[code][1] or row.get("name"),
+                "r0_net_yi": round(r0, 2), "net_yi": round(total, 2),
+            }
+    if not out:
+        return None
+    vals = list(out.values())
+    return {
+        "items": out, "covered_core": len(out), "total_core": len(CORE_POOL),
+        "sum_yi": round(sum(v["r0_net_yi"] for v in vals), 2),
+        "top_in": sorted([v for v in vals if v["r0_net_yi"] > 0],
+                         key=lambda x: -x["r0_net_yi"])[:3],
+        "top_out": sorted([v for v in vals if v["r0_net_yi"] < 0],
+                          key=lambda x: x["r0_net_yi"])[:3],
+    }
 
 
 def _bar_amount_yi(bar: list) -> float:
@@ -334,6 +393,24 @@ def build_summary(result: dict, confirmed: str, changed: bool = False) -> str:
             for r in top if r.get("ratio"))
         if detail:
             lines.insert(2, f"核心异常：{detail}")
+    sf = result.get("sina_flow") or {}
+    if sf.get("items"):
+        lines.append(
+            f"📊 新浪超大单（ETF 排行覆盖 {sf.get('covered_core', 0)}/"
+            f"{sf.get('total_core', len(CORE_POOL))}，非全池合计）："
+            f"{sf.get('sum_yi', 0):+.2f}亿")
+        for tag, key in (("流入", "top_in"), ("流出", "top_out")):
+            picked = sf.get(key) or []
+            if picked:
+                lines.append(f"　{tag}：" + " · ".join(
+                    f"{html.escape(str(v.get('name') or v.get('code')))} "
+                    f"{v['r0_net_yi']:+.2f}" for v in picked))
+        if sf.get("delta_yi") is not None:
+            lines.append(
+                f"　30min Δ（同口径 {sf.get('delta_coverage', 0)} 只）："
+                f"{sf['delta_yi']:+.2f}亿")
+        lines.append("　※ 仅上榜 ETF 的当日累计超大单，排行口径；"
+                     "不是全市场或全池合计")
     lines.append("⚠️ 价量代理（ETF 成交额/价格vs VWAP/溢价/广度），"
                  "不是订单流或份额净申赎；东财分钟资金流不可用时以此为准")
     return "\n".join(lines)
@@ -392,7 +469,7 @@ def load_state(today: str) -> dict:
             "last_pushed": None, "last_pushed_at": None, "push_count": 0,
             "data_fail_streak": 0, "data_alerted": False,
             "last_run": None, "last_label": None, "last_summary_date": None,
-            "last_summary_slot": None,
+            "last_summary_slot": None, "last_sina_flow": None,
         }
     return state
 
@@ -513,7 +590,8 @@ def send_summary(args) -> int:
         print("今日已发过盘中总结（--force 可重发）")
         return 0
     result = {"date": today, "label": state.get("last_label") or "",
-              "metrics": state.get("last_metrics") or {}}
+              "metrics": state.get("last_metrics") or {},
+              "sina_flow": state.get("last_sina_flow")}
     msg = build_summary(result, state.get("confirmed", "NORMAL"))
     print(msg)
     if args.dry_run or args.no_push:
@@ -594,6 +672,11 @@ def main() -> int:
         "quotes_missing": [c for c, _ in CORE_POOL + SECTOR_POOL if c not in quotes],
         "baseline_missing": [c for c, _ in CORE_POOL if not (baseline.get(c) or {}).get(label)],
     }
+    # 2026-12-03: 新浪 ETF 超大单排行（真实主力净额，排行覆盖）作为价量代理的交叉验证。
+    sina_flow = fetch_sina_main_flow()
+    if sina_flow:
+        sina_flow["date"] = today
+        result["sina_flow"] = sina_flow
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=1))
@@ -602,8 +685,18 @@ def main() -> int:
     state = load_state(today) if not args.dry_run else {
         "date": today, "raw": None, "streak": 0, "confirmed": "NORMAL",
         "last_pushed": None, "last_pushed_at": None, "push_count": 0,
-        "data_fail_streak": 0, "data_alerted": False,
+        "data_fail_streak": 0, "data_alerted": False, "last_sina_flow": None,
     }
+    if sina_flow:
+        prev = state.get("last_sina_flow") or {}
+        if prev.get("date") == today and prev.get("items"):
+            common = [c for c in sina_flow["items"] if c in prev["items"]]
+            if common:
+                sina_flow["delta_yi"] = round(sum(
+                    sina_flow["items"][c]["r0_net_yi"]
+                    - prev["items"][c]["r0_net_yi"] for c in common), 2)
+                sina_flow["delta_coverage"] = len(common)
+        state["last_sina_flow"] = sina_flow
     previous_confirmed = state.get("confirmed", "NORMAL")
     data_insufficient = (verdict_raw == "DATA_INSUFFICIENT")
     run_status = "ok"
