@@ -378,6 +378,7 @@ def load_state(today: str) -> dict:
             "last_pushed": None, "last_pushed_at": None, "push_count": 0,
             "data_fail_streak": 0, "data_alerted": False,
             "last_run": None, "last_label": None, "last_summary_date": None,
+            "last_summary_slot": None,
         }
     return state
 
@@ -630,11 +631,13 @@ def main() -> int:
     )
     msg = build_message(result, confirmed, state["streak"], previous_confirmed) if should_push else None
 
-    # 2026-12-03: 15:00 收盘若无状态变化，也推一条主力资金代理总结（正常日不再静默）。
+    # 2026-12-03: 11:30 午间 + 15:00 收盘，若无状态变化也各推一条主力资金代理总结
+    #（正常日不再静默；不是 10/11/14/15 心跳，只有两个固定时点）。
+    summary_slot = f"{today}|{label}"
     summary_msg = None
-    if (label == "1500" and not should_push and not data_insufficient
+    if (label in ("1130", "1500") and not should_push and not data_insufficient
             and not args.dry_run and not args.no_push
-            and state.get("last_summary_date") != today):
+            and state.get("last_summary_slot") != summary_slot):
         summary_msg = build_summary(result, confirmed)
 
     if args.print_msg and msg:
@@ -670,6 +673,7 @@ def main() -> int:
             state["last_pushed"] = confirmed
             state["last_pushed_at"] = now.isoformat(timespec="seconds")
             state["last_summary_date"] = today   # 状态消息已覆盖当日
+            state["last_summary_slot"] = summary_slot
             state["push_count"] = int(state.get("push_count", 0)) + 1
             logger.info("📢 已推送: %s", confirmed)
         else:
@@ -677,6 +681,7 @@ def main() -> int:
     elif summary_msg and not args.no_push:
         if push_telegram(summary_msg):
             state["last_summary_date"] = today
+            state["last_summary_slot"] = summary_slot
             state["push_count"] = int(state.get("push_count", 0)) + 1
             logger.info("📈 盘中主力资金代理总结已推送")
         else:
