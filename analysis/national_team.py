@@ -183,15 +183,24 @@ def _margin_context(conn, asof_date: str):
     2026-12-03 修复：只用「覆盖 >=4000 只」的完整日，避免 11-20 这类半截数据
     把 5 日变化算成 +95%；同时给出融资/融券/两融合计与 asof_date。
     """
-    rows = conn.execute(
-        "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye, 0)), COUNT(*) "
-        "FROM margin_cache WHERE trade_date<=? "
-        "GROUP BY trade_date HAVING COUNT(*)>=4000 "
-        "ORDER BY trade_date DESC LIMIT 260", (asof_date,)
-    ).fetchall()
+    # 2026-12-03: 统一走交易所汇总（margin_market.csv），避免逐股聚合口径
+    try:
+        from analysis.margin_market_store import load_market
+        md = load_market()
+        md = md[md["trade_date"] <= str(asof_date)].tail(260)
+        rows = [(r.trade_date, r.rzye, r.rqye, 1) for r in md.itertuples()]
+    except Exception:  # noqa: BLE001
+        rows = None
+    if not rows:
+        rows = conn.execute(
+            "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye, 0)), COUNT(*) "
+            "FROM margin_cache WHERE trade_date<=? "
+            "GROUP BY trade_date HAVING COUNT(*)>=4000 "
+            "ORDER BY trade_date DESC LIMIT 260", (asof_date,)
+        ).fetchall()
+        rows = list(reversed(rows))
     if len(rows) < 6:
         return None
-    rows = list(reversed(rows))
     rz = [r[1] for r in rows]
     rq = [r[2] for r in rows]
     tot = [a + b for a, b in zip(rz, rq)]
@@ -218,7 +227,10 @@ def _margin_context(conn, asof_date: str):
             pct250 = round(sum(1 for x in b250 if x <= tot[-1]) / len(b250) * 100, 0)
     regime = ("杠杆加速" if (z is not None and z >= 2)
               else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
-    if pct250 is not None and pct250 <= 10:
+    if pct250 is not None and pct250 <= 10 and z is not None and z >= 2:
+        level_state = "低位快速再杠杆"
+        warning = "低位快速再杠杆：中期低位、短期加速（20日偏多/短期回撤风险并存）"
+    elif pct250 is not None and pct250 <= 10:
         level_state, warning = "低位（过冷）", "过冷：未来20日反弹概率高于基准"
     elif z is not None and z >= 2:
         level_state, warning = "加速（过热警戒）", "过热警戒：短期回撤概率抬升"

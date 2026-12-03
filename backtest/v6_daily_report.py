@@ -706,18 +706,12 @@ def compute_fragility_info():
 def _leverage_watch(asof_date):
     """两融杠杆观察（不进入 G1-G5 评分，仅提示）。"""
     try:
-        conn = sqlite3.connect(STOCK_DB)
-        try:
-            rows = conn.execute(
-                "SELECT trade_date, SUM(rzye), SUM(COALESCE(rqye,0)) "
-                "FROM margin_cache WHERE trade_date<=? "
-                "GROUP BY trade_date HAVING COUNT(*)>=4000 "
-                "ORDER BY trade_date DESC LIMIT 260", (asof_date,)).fetchall()
-        finally:
-            conn.close()
+        from analysis.margin_market_store import load_market
+        md = load_market()
+        md = md[md["trade_date"] <= str(asof_date)].tail(260)
+        rows = [(r.trade_date, r.rzye, r.rqye) for r in md.itertuples()]
         if len(rows) < 6:
             return None
-        rows = list(reversed(rows))
         tot = [(r[1] + r[2]) / 1e8 for r in rows]
         chg5 = (tot[-1] / tot[-6] - 1) * 100
         hist = [(tot[i] / tot[i - 5] - 1) * 100 for i in range(5, len(tot) - 1)]
@@ -730,9 +724,21 @@ def _leverage_watch(asof_date):
         regime = ("杠杆加速" if (z is not None and z >= 2)
                   else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
         pct250 = round(sum(1 for x in tot[-251:-1] if x <= tot[-1]) / len(tot[-251:-1]) * 100, 0) if len(tot) >= 120 else None
+        if pct250 is not None and pct250 <= 10 and z is not None and z >= 2:
+            level = "低位快速再杠杆"
+        elif pct250 is not None and pct250 <= 10:
+            level = "低位过冷"
+        elif z is not None and z >= 2:
+            level = "加速过热"
+        elif z is not None and z <= -2:
+            level = "快速去杠杆"
+        elif pct250 is not None and pct250 >= 90:
+            level = "高位"
+        else:
+            level = "平稳"
         return {"asof": rows[-1][0], "chg_5d_pct": round(chg5, 2),
                 "z": round(z, 2) if z is not None else None, "regime": regime,
-                "pct_250d": pct250}
+                "pct_250d": pct250, "level_state": level}
     except Exception:  # noqa: BLE001
         return None
 
@@ -976,7 +982,7 @@ def generate_html(report_date, next_date, feat_date, price_date, model_ver, temp
         _lw = rl.get("leverage_watch") or {}
         lev_watch_txt = ""
         if _lw.get("regime") in ("杠杆加速", "去杠杆压力"):
-            lev_watch_txt = (f"<br>📈 杠杆观察（不计分）：<b>{_esc(_lw.get('regime'))}</b>"
+            lev_watch_txt = (f"<br>📈 杠杆观察（不计分）：<b>{_esc(_lw.get('level_state') or _lw.get('regime'))}</b>"
                              f"（两融5日{_lw.get('chg_5d_pct', 0):+.2f}%，z={_lw.get('z', '—')}，"
                              f"250日分位{_lw.get('pct_250d', '—')}%，asof {_esc(_lw.get('asof'))}）")
         risk_html = f"""
