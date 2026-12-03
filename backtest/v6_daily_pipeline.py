@@ -10,6 +10,8 @@ v6_daily_pipeline.py — V6 日报生产管道
   python3 backtest/v6_daily_pipeline.py --telegram --deploy  # 完整流程+推送
 
 ── Changelog ──
+# 2026-12-03 Claude: 日报子进程 timeout 600→1800 — 12-03 02:45 因 Pages 等待 900s >
+#   子进程 600s 而超时（页面已 200，但 TG 未发）；1800s 覆盖生成+等待+推送。
 # 2026-12-02 Claude: 重训节奏修复 — refresh_models() 原用模型文件名后缀（标签日期，落后
 #   10-12 天）算 age，导致每天重训；改为模型文件 mtime（真实训练时间）判断 7 天。
 #   周日 02:30 独立 cron 已删（与管道重复）；周一/每 7 天由本管道负责。
@@ -433,7 +435,9 @@ def main():
     if args.deploy:
         cmd.append("--deploy")
 
-    result = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600)
+    # 2026-12-03: 600→1800 — 报告脚本内 Pages 等待已 900s，600s 会在部署等待中杀进程
+    # （12-03 02:45 页面已 200 但 TG 未发）。1800s 覆盖生成+900s 等待+推送。
+    result = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=1800)
 
     # 2026-09-15 Claude: 全量回显下游 stderr，按标记分级。
     #   旧逻辑 `if "✅" in line or "温度" in line` 只回显成功行 →
