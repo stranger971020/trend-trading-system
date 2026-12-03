@@ -229,11 +229,11 @@ def _margin_context(conn, asof_date: str):
               else ("去杠杆压力" if (z is not None and z <= -2) else "平稳"))
     if pct250 is not None and pct250 <= 10 and z is not None and z >= 2:
         level_state = "低位快速再杠杆"
-        warning = "低位快速再杠杆：中期低位、短期加速（20日偏多/短期回撤风险并存）"
+        warning = "低位快速再杠杆：中期低位、短期加速（20日偏多/短期回撤风险需观察）"
     elif pct250 is not None and pct250 <= 10:
         level_state, warning = "低位（过冷）", "过冷：未来20日反弹概率高于基准"
     elif z is not None and z >= 2:
-        level_state, warning = "加速（过热警戒）", "过热警戒：短期回撤概率抬升"
+        level_state, warning = "加速（观察）", "加速（观察）：短期回撤风险需观察"
     elif z is not None and z <= -2:
         level_state, warning = "快速去杠杆", "去杠杆：波动放大"
     elif pct250 is not None and pct250 >= 90:

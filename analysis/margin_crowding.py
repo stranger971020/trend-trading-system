@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""margin_crowding.py — 两融 × ETF × 主力流 拥挤度（P3 结论的展示层）
+"""margin_crowding.py — 两融 × ETF × 主力流 同向流入观察（P3 探索）
 
 2026-12-03。P3 完整样本（2015-2026）结论：
   · 两融↑ + ETF申购↑：未来20日 -0.30%（基准 +0.28%），回撤≥10% 7%；
   · 三路同向流入（两融/ETF/主力流都为正）：仅 23 天，回撤≥10% 17%；
   · 两融↓ + ETF申购：+0.54%，但分年不稳定，不能单独抄底。
-因此「拥挤」只做风险提示，不做买卖信号。
+2026-12-03 用户审计后降级：这是「资金同向流入」的观察，不是仓位拥挤度；
+样本仅 23 天/11 段、事后选阈值、未做样本外验证。只做风险提示，不做买卖信号。
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ def compute(asof: str | None = None) -> dict:
     e = e.dropna(subset=["etf5"])
     mf = mf.dropna(subset=["main5"])
     if m.empty or e.empty:
-        return {"status": "数据不足", "crowded": False,
+        return {"status": "数据不足", "watch": False,
                 "note": "两融或 ETF 数据不足"}
     mr = m.iloc[-1]
     er = e.iloc[-1]
@@ -47,31 +48,31 @@ def compute(asof: str | None = None) -> dict:
     up_m, up_e = m5 > 0, e5 > 0
     up_f = (f5 is not None and f5 > 0)
     if up_m and up_e and up_f:
-        status = "三路同向流入（拥挤）"
-        note = "历史样本仅23天：未来20日 -0.14%、回撤≥10% 17%"
-        crowded = True
+        status = "三路同向流入（观察）"
+        note = "观察：全样本23天/11段；样本外2022-26 n=10、20日 -3.23%、回撤30%，方向不稳，仅观察"
+        watch = True
     elif up_m and up_e:
-        status = "两融+ETF同向申购（拥挤）"
-        note = "历史：未来20日 -0.30% vs 基准 +0.28%，回撤≥10% 7%"
-        crowded = True
+        status = "两融+ETF同向申购（观察）"
+        note = "观察：全样本574天；样本外2022-26 20日 -0.72%（基准 -0.17%），仅弱提示"
+        watch = True
     elif (not up_m) and up_e and up_f:
         status = "去杠杆+机构托底"
         note = "历史20日 +0.54%，但分年不稳定，不能单独抄底"
-        crowded = False
+        watch = False
     elif (not up_m) and (not up_e) and (f5 is not None and f5 <= 0):
         status = "三路同向流出"
         note = "历史方向不稳定（2015/2018 继续跌，2020/2023 接近底部）"
-        crowded = False
+        watch = False
     else:
         status = "分歧"
         note = "三路资金方向不一致，无稳定统计优势"
-        crowded = False
+        watch = False
     return {
         "asof_margin": mr.trade_date, "asof_etf": er.trade_date,
         "asof_main": fr.trade_date if fr is not None else None,
         "margin5": round(m5, 2), "etf5_yi": round(e5, 1),
         "main5_yi": round(f5, 1) if f5 is not None else None,
-        "status": status, "crowded": crowded, "note": note,
+        "status": status, "watch": watch, "note": note,
     }
 
 

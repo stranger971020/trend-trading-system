@@ -729,7 +729,7 @@ def _leverage_watch(asof_date):
         elif pct250 is not None and pct250 <= 10:
             level = "低位过冷"
         elif z is not None and z >= 2:
-            level = "加速过热"
+            level = "加速（观察）"
         elif z is not None and z <= -2:
             level = "快速去杠杆"
         elif pct250 is not None and pct250 >= 90:
@@ -1379,7 +1379,7 @@ function filterIndustry() {{
             _crowd = {}
         _crowd_txt = ""
         if _crowd.get("status"):
-            _crowd_txt = (f'<br>🚦 资金拥挤度：<b>{_esc(_crowd.get("status"))}</b>'
+            _crowd_txt = (f'<br>🚦 资金同向流入（观察）：<b>{_esc(_crowd.get("status"))}</b>'
                           f'（两融5 {_crowd.get("margin5", 0):+.2f}% · '
                           f'ETF5 {_crowd.get("etf5_yi", 0):+.0f}亿 · '
                           f'主力5 {(_crowd.get("main5_yi") or 0):+.0f}亿）'
@@ -1909,9 +1909,9 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
     except Exception:
         _crowd = {}
     if _crowd.get("status"):
-        _ci = "⚠️" if _crowd.get("crowded") else "🚦"
+        _ci = "⚠️" if _crowd.get("watch") else "🚦"
         lines.append(
-            f"{_ci} 资金拥挤度: {_crowd.get('status')}"
+            f"{_ci} 资金同向流入: {_crowd.get('status')}"
             f"（两融5 {_crowd.get('margin5', 0):+.2f}% · "
             f"ETF5 {_crowd.get('etf5_yi', 0):+.0f}亿 · "
             f"主力5 {(_crowd.get('main5_yi') or 0):+.0f}亿）")
