@@ -49,10 +49,23 @@ def etf_netbuy() -> pd.DataFrame:
         index="trade_date", columns="ts_code", values="close").reindex(p.index).ffill()
     # Δ万份 × 10000 份 × 价格 / 1e8 = Δ*price/1e4 亿元
     net = (d * px / 1e4).sum(axis=1)
+    n_etf = p.notna().sum(axis=1)   # 当日有份额数据的 ETF 数
     # ETF 份额 T+1 发布：t 日可用的净申购是 t-1 份额变化 → 滞后一日
     net = net.shift(1)
+    n_etf = n_etf.shift(1)
     return pd.DataFrame({"trade_date": net.index,
-                         "etf_netbuy_yi": net.values})
+                         "etf_netbuy_yi": net.values,
+                         "n_etf": n_etf.values})
+
+
+def mainflow_df() -> pd.DataFrame:
+    p = os.path.join(config.DATA_DIR, "moneyflow_market.csv")
+    if not os.path.exists(p):
+        return pd.DataFrame(columns=["trade_date", "main5"])
+    df = pd.read_csv(p, dtype={"trade_date": str}).sort_values("trade_date")
+    col = "main_net_yi" if "main_net_yi" in df.columns else "net_mf_yi"
+    df["main5"] = df[col].rolling(5).sum()
+    return df[["trade_date", "main5"]]
 
 
 def index_df() -> pd.DataFrame:
@@ -75,9 +88,11 @@ def main() -> int:
     e = etf_netbuy()
     e["etf5"] = e.etf_netbuy_yi.rolling(5).sum()
     idx = index_df()
+    mf = mainflow_df()
     df = m.merge(e, on="trade_date", how="inner").merge(
+        mf, on="trade_date", how="left").merge(
         idx[["trade_date", "close", "fwd20", "dd20"]], on="trade_date", how="inner")
-    df = df.dropna(subset=["chg5", "etf5", "fwd20"])
+    df = df[(df.n_etf >= 10)].dropna(subset=["chg5", "etf5", "fwd20"])
     print(f"样本 {len(df)} 日 · {df.trade_date.min()} → {df.trade_date.max()}")
 
     def stat(mask, label):
@@ -94,6 +109,21 @@ def main() -> int:
     stat((df.chg5 <= 0) & (df.etf5 > 0), "两融↓ + ETF申购")
     stat((df.chg5 <= 0) & (df.etf5 <= 0), "两融↓ + ETF赎回")
     print(f"相关：两融5日 vs ETF5日 {df.chg5.corr(df.etf5):+.2f}（Pearson）")
+    if "main5" in df and df.main5.notna().any():
+        d2 = df.dropna(subset=["main5"])
+        print(f"\n三路资金（两融/ETF/主力流，n={len(d2)}）：")
+        stat2 = lambda mask, label: (
+            (lambda x: print(
+                f"{label:20} n={len(x):3d} · 未来20日 {x.fwd20.mean()*100:+.2f}% · "
+                f"P(涨≥10%) {(x.fwd20>=0.10).mean():.0%} · "
+                f"P(回撤≥10%) {(x.dd20<=-0.10).mean():.0%}"))(d2[mask])
+            if len(d2[mask]) >= 5 else None)
+        stat2((d2.chg5 > 0) & (d2.etf5 > 0) & (d2.main5 > 0), "三路同向流入")
+        stat2((d2.chg5 <= 0) & (d2.etf5 <= 0) & (d2.main5 <= 0), "三路同向流出")
+        stat2((d2.chg5 > 0) & (d2.etf5 < 0) & (d2.main5 < 0), "杠杆独进/机构撤")
+        stat2((d2.chg5 < 0) & (d2.etf5 > 0) & (d2.main5 > 0), "去杠杆/机构托底")
+        print(f"相关：两融 vs 主力流 {d2.chg5.corr(d2.main5):+.2f} · "
+              f"ETF vs 主力流 {d2.etf5.corr(d2.main5):+.2f}")
 
     # 政策事件前后两融变化（描述性）
     try:
