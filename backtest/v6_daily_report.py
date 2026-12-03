@@ -1372,6 +1372,18 @@ function filterIndustry() {{
         _sec_in = [v["name"] for v in _sec.values() if v["streak_in"] >= 2]
         _idx = _t.get("l2_index_context") or {}
         _mg = _t.get("l3_margin_context") or {}
+        try:
+            from analysis.margin_crowding import compute as _crowd_compute
+            _crowd = _crowd_compute(report_date)
+        except Exception:
+            _crowd = {}
+        _crowd_txt = ""
+        if _crowd.get("status"):
+            _crowd_txt = (f'<br>🚦 资金拥挤度：<b>{_esc(_crowd.get("status"))}</b>'
+                          f'（两融5 {_crowd.get("margin5", 0):+.2f}% · '
+                          f'ETF5 {_crowd.get("etf5_yi", 0):+.0f}亿 · '
+                          f'主力5 {(_crowd.get("main5_yi") or 0):+.0f}亿）'
+                          f'<span style="color:#94a3b8"> {_esc(_crowd.get("note", ""))}</span>')
         _pos = _idx.get("pos_in_60d_range_pct")
         _zone = "低位区" if (_pos is not None and _pos < 30) else ("高位区" if (_pos is not None and _pos > 70) else "中位区")
         _mg_chg = _mg.get("chg_5d_pct_total", _mg.get("chg_5d_pct", 0))
@@ -1410,7 +1422,7 @@ function filterIndustry() {{
         （融资{_mg.get('rzye_latest_yi', '—')}+融券{_mg.get('rqye_latest_yi', '—')}）
         | 5日{_mg_trend}({_mg_chg:+.2f}%) | {_mg.get('level_state', _mg.get('leverage_regime', '—'))}
         (z={_mg.get('chg_5d_z', '—')}, 250日分位{_mg.get('pct_250d', '—')}%)
-        | asof {_mg.get('asof_date', '—')}
+        | asof {_mg.get('asof_date', '—')}{_crowd_txt}
       </div>
     </div>"""
 
@@ -1891,6 +1903,18 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
         lines.append(f"🌊 主升浪: {_w}")
 
     # 🏛️ 国家队雷达（平准基金进出场, 2026-11-06 Hermes 新增）
+    try:
+        from analysis.margin_crowding import compute as _crowd_compute
+        _crowd = _crowd_compute(report_date)
+    except Exception:
+        _crowd = {}
+    if _crowd.get("status"):
+        _ci = "⚠️" if _crowd.get("crowded") else "🚦"
+        lines.append(
+            f"{_ci} 资金拥挤度: {_crowd.get('status')}"
+            f"（两融5 {_crowd.get('margin5', 0):+.2f}% · "
+            f"ETF5 {_crowd.get('etf5_yi', 0):+.0f}亿 · "
+            f"主力5 {(_crowd.get('main5_yi') or 0):+.0f}亿）")
     if team_info and team_info.get("verdict") != "NO_DATA":
         _tv = {"EXIT": ("🔴", "离场"), "ENTRY": ("🟢", "入场"),
                "ROTATE": ("🔄", "调仓(非离场)"), "NEUTRAL": ("⚪", "中性")}
