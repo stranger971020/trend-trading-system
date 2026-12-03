@@ -139,6 +139,13 @@ def main(argv=None) -> int:
         if os.path.exists(MF_CSV) else False
     print(f"检查 {last_done}: etf_share={ns} moneyflow={'ok' if mf_ok else 'MISSING'}",
           flush=True)
+    # 过热复合分（依赖以上数据）
+    try:
+        import subprocess
+        subprocess.run([sys.executable, os.path.join(ROOT, "analysis", "market_overheat_model.py"),
+                        "--update"], cwd=ROOT, check=False, timeout=180)
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ 过热复合分更新失败（不阻断）: {e}", flush=True)
     return 0 if (ns >= MIN_SHARE and mf_ok) else 2
 
 

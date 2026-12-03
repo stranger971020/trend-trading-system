@@ -1377,6 +1377,15 @@ function filterIndustry() {{
             _crowd = _crowd_compute(report_date)
         except Exception:
             _crowd = {}
+        try:
+            from analysis.market_heat_store import latest as _heat_latest
+            _heat = _heat_latest(report_date) or {}
+        except Exception:
+            _heat = {}
+        _heat_txt = ""
+        if _heat.get("heat") is not None:
+            _heat_txt = (f'<br>🔥 过热复合分：<b>{_heat.get("heat", 0):.1f}/100</b>'
+                         f'（{_esc(_heat.get("label", ""))}；≥80 为过热观察）')
         _crowd_txt = ""
         if _crowd.get("status"):
             _crowd_txt = (f'<br>🚦 资金同向流入（观察）：<b>{_esc(_crowd.get("status"))}</b>'
@@ -1422,7 +1431,7 @@ function filterIndustry() {{
         （融资{_mg.get('rzye_latest_yi', '—')}+融券{_mg.get('rqye_latest_yi', '—')}）
         | 5日{_mg_trend}({_mg_chg:+.2f}%) | {_mg.get('level_state', _mg.get('leverage_regime', '—'))}
         (z={_mg.get('chg_5d_z', '—')}, 250日分位{_mg.get('pct_250d', '—')}%)
-        | asof {_mg.get('asof_date', '—')}{_crowd_txt}
+        | asof {_mg.get('asof_date', '—')}{_heat_txt}{_crowd_txt}
       </div>
     </div>"""
 
@@ -1908,6 +1917,13 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
         _crowd = _crowd_compute(report_date)
     except Exception:
         _crowd = {}
+    try:
+        from analysis.market_heat_store import latest as _heat_latest
+        _heat = _heat_latest(report_date) or {}
+    except Exception:
+        _heat = {}
+    if _heat.get("heat") is not None:
+        lines.append(f"🔥 过热复合分: {_heat.get('heat', 0):.0f}/100（{_heat.get('label', '—')}；≥80 过热观察）")
     if _crowd.get("status"):
         _ci = "⚠️" if _crowd.get("watch") else "🚦"
         lines.append(
