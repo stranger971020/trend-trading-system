@@ -23,5 +23,5 @@ def latest(asof: str | None = None) -> dict | None:
     r["label"] = ("过热观察" if heat >= 80 else "偏热" if heat >= 65
                   else "中性" if heat >= 35 else "偏冷")
     r["note"] = ("≥80 为过热观察：测试期 12 天/6 段，P(20日回撤≥10%) 17% vs 基准2%"
-                 if heat >= 80 else "复合分 0-100，等权：仓位/加速/价格/交易/广度/资金")
+                 if heat >= 80 else "复合分 0-100，12项等权（含250日区间位置/MA60/20日趋势）")
     return r

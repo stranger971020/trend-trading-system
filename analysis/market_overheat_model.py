@@ -62,7 +62,7 @@ def breadth() -> pd.DataFrame:
     return df
 
 
-def build() -> pd.DataFrame:
+def build(extended: bool = True) -> pd.DataFrame:
     idx = pd.read_sql_query(
         "SELECT trade_date, close, amount FROM sw_index_daily "
         "WHERE ts_code='000300.SH' ORDER BY trade_date",
@@ -86,6 +86,12 @@ def build() -> pd.DataFrame:
     df["ext20"] = df.close / df.ma20 - 1
     df["ret60"] = df.close / df.close.shift(60) - 1
     df["amt_ratio"] = df.amount / df.amount.rolling(20).mean()
+    df["ma60"] = df.close.rolling(60).mean()
+    df["ma60_dev"] = df.close / df.ma60 - 1
+    df["ret20"] = df.close / df.close.shift(20) - 1
+    df["pos250"] = ((df.close - df.close.rolling(250, min_periods=120).min()) /
+                    (df.close.rolling(250, min_periods=120).max() -
+                     df.close.rolling(250, min_periods=120).min()) * 100)
     comps = {
         "margin_level": roll_pct(df.total),
         "margin_chg5": roll_pct(df.chg5),
@@ -97,6 +103,12 @@ def build() -> pd.DataFrame:
         "main5": roll_pct(df.main5),
         "breadth": roll_pct(df.up_ratio),
     }
+    if extended:
+        comps.update({
+            "pos250": df.pos250,
+            "ma60_dev": roll_pct(df.ma60_dev),
+            "ret20": roll_pct(df.ret20),
+        })
     for k, v in comps.items():
         df[f"p_{k}"] = v
     pcols = [f"p_{k}" for k in comps]
@@ -136,11 +148,12 @@ def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--update", action="store_true", help="只更新 data_storage/market_heat.csv")
+    ap.add_argument("--basic", action="store_true", help="仅用原 9 项（不含250日位置/MA60/20日趋势）")
     args = ap.parse_args()
-    df = build()
+    df = build(extended=not args.basic)
     if args.update:
         cols = ["trade_date", "heat", "n_comp"] + [c for c in df.columns if c.startswith("p_")]
-        out = df.dropna(subset=["heat"])[cols].tail(500)
+        out = df.dropna(subset=["heat"])[cols]
         p = os.path.join(config.DATA_DIR, "market_heat.csv")
         out.to_csv(p, index=False)
         print(f"✅ 过热复合分已更新: {p} ({len(out)} 日, 最新 {out.trade_date.max()})")
