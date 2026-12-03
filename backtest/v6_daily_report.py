@@ -1382,6 +1382,18 @@ function filterIndustry() {{
             _heat = _heat_latest(report_date) or {}
         except Exception:
             _heat = {}
+        try:
+            from analysis.strategy_split import snapshot as _split_snapshot
+            _split = _split_snapshot(report_date)
+        except Exception:
+            _split = {}
+        _split_txt = ""
+        if _split.get("trend") and _split.get("reversal"):
+            _split_txt = (f'<br>🧭 策略分轨：趋势 <b>{_esc(_split["trend"].get("action"))}</b>'
+                          f'（{_esc(_split["trend"].get("state"))}，暴露'
+                          f'{_split["trend"].get("exposure", 0):.0%}）'
+                          f' · 反转 <b>{_esc(_split["reversal"].get("action"))}</b>'
+                          f'（{_esc(_split["reversal"].get("regime"))}）；不自动合并')
         _heat_txt = ""
         if _heat.get("heat") is not None:
             _heat_txt = (f'<br>🔥 过热复合分：<b>{_heat.get("heat", 0):.1f}/100</b>'
@@ -1431,7 +1443,7 @@ function filterIndustry() {{
         （融资{_mg.get('rzye_latest_yi', '—')}+融券{_mg.get('rqye_latest_yi', '—')}）
         | 5日{_mg_trend}({_mg_chg:+.2f}%) | {_mg.get('level_state', _mg.get('leverage_regime', '—'))}
         (z={_mg.get('chg_5d_z', '—')}, 250日分位{_mg.get('pct_250d', '—')}%)
-        | asof {_mg.get('asof_date', '—')}{_heat_txt}{_crowd_txt}
+        | asof {_mg.get('asof_date', '—')}{_heat_txt}{_crowd_txt}{_split_txt}
       </div>
     </div>"""
 
@@ -1924,6 +1936,16 @@ def generate_telegram_msg(report_date, next_date, temp_info, decay_info, danger_
         _heat = {}
     if _heat.get("heat") is not None:
         lines.append(f"🔥 过热复合分: {_heat.get('heat', 0):.0f}/100（{_heat.get('label', '—')}；≥80 过热观察；仅预警）")
+    try:
+        from analysis.strategy_split import snapshot as _split_snapshot
+        _split = _split_snapshot(report_date)
+    except Exception:
+        _split = {}
+    if _split.get("trend") and _split.get("reversal"):
+        lines.append(f"🧭 策略分轨: 趋势 {_split['trend'].get('action')}"
+                     f"（{_split['trend'].get('state')}） · "
+                     f"反转 {_split['reversal'].get('action')}"
+                     f"（{_split['reversal'].get('regime')}）；不自动合并")
     if _crowd.get("status"):
         _ci = "⚠️" if _crowd.get("watch") else "🚦"
         lines.append(
