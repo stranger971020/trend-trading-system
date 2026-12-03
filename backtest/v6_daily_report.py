@@ -1354,7 +1354,9 @@ function filterIndustry() {{
         ▸ 沪深300 <b>{_idx.get('close', '—')}</b> | 60日区间 {(_pos if _pos is not None else '—')}% ({_zone}) | 5日 {_idx.get('chg_5d_pct', '—')}%<br>
         ▸ 两融余额 <b>{_mg.get('rzrqye_latest_yi', _mg.get('rzye_latest_yi', '—'))}</b>亿
         （融资{_mg.get('rzye_latest_yi', '—')}+融券{_mg.get('rqye_latest_yi', '—')}）
-        | 5日{_mg_trend}({_mg_chg:+.2f}%) | asof {_mg.get('asof_date', '—')}
+        | 5日{_mg_trend}({_mg_chg:+.2f}%) | {_mg.get('leverage_regime', '—')}
+        (z={_mg.get('chg_5d_z', '—')}, 60日分位{_mg.get('pct_60d', '—')}%)
+        | asof {_mg.get('asof_date', '—')}
       </div>
     </div>"""
 

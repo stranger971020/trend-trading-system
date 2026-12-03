@@ -7,7 +7,7 @@
 
 | 时间 | 任务 | 产物/推送 | 依赖的数据/源 |
 |---|---|---|---|
-| **00:10** | `data_refresh.py` | `stock_daily`、`sw_index_daily`、`sw_l2_index_daily`、`margin_cache`、`moneyflow_cache`、`etf_share`、`etf_daily`；V4/V5 特征矩阵；日志 | Tushare `trade_cal/daily/fund_share/fund_daily/margin`；AKShare 指数；东财资金流；约 65 分钟（到 01:15 左右） |
+| **00:10** | `data_refresh.py` | `stock_daily`、`sw_index_daily`、`sw_l2_index_daily`、`margin_cache`（逐日回补近30天缺口/融券字段）、`moneyflow_cache`、`etf_share`、`etf_daily`；V4/V5 特征矩阵；日志 | Tushare `trade_cal/daily/fund_share/fund_daily/margin_detail`；AKShare 指数；东财资金流；约 65 分钟（到 01:15 左右） |
 | **02:02** | `daily_bot_doc_check.py`（全量） | 健康检查状态、运维手册、TG 摘要 | 各任务日志、DB、cron、launchd、`schedules.json`；**支撑性**，不产出投资信号 |
 | **02:45** | `v6_daily_pipeline.py --telegram --deploy` | `reports/v6_daily/v6_daily_<D>.html/json`；TG 日报；GitHub Pages；模型 mtime≥7 天时重训 | `stock_daily`、V4/V5、模型 pkl、`risk_state.json`、`etf_share`、`sw_index_daily`、`margin_cache`、情绪/决策卡 |
 | **03:00（每月1日）** | `policy-signal app.run selfcheck` | 18 项自检日志（当前 18/18） | 政策 DB、事件库、归档、源健康 |
@@ -44,11 +44,11 @@
 |---|---|---|---|
 | **15:30** | policy intraday `1530` | 政策卡（仅新） | 政策 DB/事件 |
 | **17:30** | policy EOD `--no-push` | `policy/latest.json`、政策页面、`daily_state`/`verdicts`；**不单独推 TG** | 官方/转载源、政策 DB、市场数据 |
-| **18:30** | `run_quant_ratio.sh quant` + `dashboard_evening_summary.py` | **一条「投资晚报（收盘复盘）」**：①今日盘面 ②盘中主力资金代理 ③早间计划 vs 实际 ④今日政策/要闻 ⑤明日关注；`quant_data.json`、`dashboard_investment.html`、`history/`、git/Pages；**刷新链内联 `dashboard_health.py --phase evening`（异常才推）** | 18:30 collect（东财/Tushare 回退/ETF/新闻）、`policy/latest.json`、最新 V6 JSON（前一日）、腾讯指数、`national_team_intraday` state/snapshots、`intraday_monitor_<D>.log`、news digest；`QUANT_NO_PUSH=1` |
+| **18:30** | `run_quant_ratio.sh quant` + `dashboard_evening_summary.py` | **一条「投资晚报（收盘复盘）」**：①今日盘面 ②盘中主力资金代理 ③早间计划 vs 实际 ④今日政策/要闻 ⑤明日关注；`quant_data.json`、`dashboard_investment.html`、`history/`、git/Pages；**刷新链内联 `dashboard_health.py --phase evening`（异常才推）** | 18:30 collect（东财/Tushare 回退/ETF/新闻/两融）、`policy/latest.json`、最新 V6 JSON（前一日）、腾讯指数、`national_team_intraday` state/snapshots、`intraday_monitor_<D>.log`、news digest；`QUANT_NO_PUSH=1` |
 | **20:00–23:59** | journal daemon `maybe_scheduled` | 复盘提醒 TG（幂等） | `reminder_state.json`、records、TG；20:00 cron 已删，daemon 独立负责 |
 | **21:30** | `backfill_quant_flow.py` | 主力资金补抓/看板数据更新；**内联 `dashboard_health.py --phase backfill`（仍缺才推）** | 东财主力流 → Tushare 同口径回退、`quant_data.json`；已有数据零成本退出 |
 | **22:17** | `refresh_t1_shares.py`（T+1 初抓） | 沪深 ETF 份额、`etf_share_ingest`、`nt_shares_szse.json`、看板更新/信号 | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存；写入趋势库 D 日份额，次日 09:17 复核 |
-| **23:30** | `dashboard_health.py --phase final` | **投资看板终检 TG（仅异常）**：覆盖 ①-⑨ 全部模块的新鲜度/完整性（ETF、主力、要闻、信号、V6、政策、情绪、浮盈保护、量化活跃度/持仓）+ 渲染/verify；18:30 与 21:30 已内联自检（`evening`/`backfill`），这是最后一道网 | `quant_data.json`、`dashboard_investment.html`、V6 摘要、`policy/latest.json`、`cache/quant_activity.json`、`cache/quant_holdings.json` |
+| **23:30** | `dashboard_health.py --phase final` | **投资看板终检 TG（仅异常）**：覆盖 ①-⑩ 全部模块的新鲜度/完整性（ETF、主力、要闻、信号、V6、政策、情绪、浮盈保护、量化活跃度/持仓、两融）+ 渲染/verify；18:30 与 21:30 已内联自检（`evening`/`backfill`），这是最后一道网 | `quant_data.json`、`dashboard_investment.html`、V6 摘要、`policy/latest.json`、`cache/quant_activity.json`、`cache/quant_holdings.json` |
 
 ## 五、周期任务
 
@@ -95,4 +95,5 @@ SSE/SZSE 交易所份额 ──> 22:17 初抓 + 09:17 复核 ──> etf_share /
 - **东财全市场主力流**：18:30 日频与盘中分钟接口当前均可能空响应/断连；盘中“主力资金代理”是 ETF 池价量代理，不是东财“主力净流入”。新浪超大单排行是真实净额但**只覆盖进入 top100 流入/流出榜的 ETF**（实测核心池 4–5/8），是交叉验证，不能当全池或全市场合计。
 - **18:30 全宽基 ETF 净申购**：沪市 T+1，18:30 仍可能显示 `—（缺沪市）`；22:17 T+1 初抓后补齐。
 - **V6 时效**：当日 V6 在次日 02:45 生成；18:30 晚报里的 V6 只作为“早间计划参考”。
+- **两融**：`margin_cache` 只有 T+1 数据；投资看板 ⑩ 与 V6 国家队 L3 展示两融合计/5日/20日/杠杆状态；V6 02:45 的 asof 通常比行情晚约 2 个交易日。
 - **盘中主力资金代理**：每半小时 8 条（10:01/10:31/11:01/11:31/13:31/14:01/14:31/15:01），2026-12-04 起自动；今天 15:01 已手动补发一条。
