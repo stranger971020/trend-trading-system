@@ -23,7 +23,8 @@
 | **09:17** | `refresh_t1_shares.py`（T+1 复核） | 修订/切日提示 TG；`etf_share_ingest`、`etf_share`、`nt_shares_szse.json` | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存、晚间价格基准 |
 | **09:20** | `preopen_discipline.py` | **盘前纪律卡 TG**（仓位/持仓/出场/预案） | 最新 V6 JSON、`policy/latest.json`、`data/ledger.json`、`data/account.json`、腾讯实时 |
 | **09:20** | `intraday_monitor_bot.py`（launchd） | 预案触发 TG、15:00 收工总结、`intraday_monitor_<D>.log` | 腾讯/新浪指数实时、预案规则；30 秒轮询至 15:00；普通模式（12-04 起） |
-| **09:45** | `dashboard_health.py --phase morning` | **投资看板次日复核自检 TG（仅异常）**：09:45 仍缺沪市 T+1 才报警 | `quant_data.json`、`dashboard_investment.html`、`verify_quant.py`；09:17 T+1 复核之后 |
+| **08:50** | `dashboard_health.py --phase preopen` | **开盘前自检 TG（仅异常）**：V6 02:45、要闻 08:30 是否产出（过了点无自动重试）；09:17 能救的份额/主力只降级提示 | V6 摘要、`news_digest`、`quant_data.json`；在 09:17 T+1 复核之前 |
+| **09:25** | `dashboard_health.py --phase morning` | **盘前复核 TG（仅异常）**：09:17 后仍缺沪市/主力/深市 → 必须在开盘前人工处理 | `quant_data.json`、`dashboard_investment.html`、`verify_quant.py`；09:17 T+1 复核之后、09:30 开盘之前 |
 
 ## 三、盘中：政策卡 + 国家队/主力资金代理 + 风险预案
 
