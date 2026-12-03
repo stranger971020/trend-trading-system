@@ -47,7 +47,7 @@
 | **20:00–23:59** | journal daemon `maybe_scheduled` | 复盘提醒 TG（幂等） | `reminder_state.json`、records、TG；20:00 cron 已删，daemon 独立负责 |
 | **21:30** | `backfill_quant_flow.py` | 主力资金补抓/看板数据更新；**内联 `dashboard_health.py --phase backfill`（仍缺才推）** | 东财主力流 → Tushare 同口径回退、`quant_data.json`；已有数据零成本退出 |
 | **22:17** | `refresh_t1_shares.py`（T+1 初抓） | 沪深 ETF 份额、`etf_share_ingest`、`nt_shares_szse.json`、看板更新/信号 | SSE/SZSE 份额、`quant_data.json`、dashboard 缓存；写入趋势库 D 日份额，次日 09:17 复核 |
-| **23:30** | `dashboard_health.py --phase final` | **投资看板终检 TG（仅异常）**：刷新时间/主力末日/深市/渲染/verify | `quant_data.json`、`dashboard_investment.html`；18:30 与 21:30 已内联自检（`evening`/`backfill`），这是最后一道网 |
+| **23:30** | `dashboard_health.py --phase final` | **投资看板终检 TG（仅异常）**：覆盖 ①-⑨ 全部模块的新鲜度/完整性（ETF、主力、要闻、信号、V6、政策、情绪、浮盈保护、量化活跃度/持仓）+ 渲染/verify；18:30 与 21:30 已内联自检（`evening`/`backfill`），这是最后一道网 | `quant_data.json`、`dashboard_investment.html`、V6 摘要、`policy/latest.json`、`cache/quant_activity.json`、`cache/quant_holdings.json` |
 
 ## 五、周期任务
 
