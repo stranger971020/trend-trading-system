@@ -49,6 +49,8 @@ def etf_netbuy() -> pd.DataFrame:
         index="trade_date", columns="ts_code", values="close").reindex(p.index).ffill()
     # Δ万份 × 10000 份 × 价格 / 1e8 = Δ*price/1e4 亿元
     net = (d * px / 1e4).sum(axis=1)
+    # ETF 份额 T+1 发布：t 日可用的净申购是 t-1 份额变化 → 滞后一日
+    net = net.shift(1)
     return pd.DataFrame({"trade_date": net.index,
                          "etf_netbuy_yi": net.values})
 
