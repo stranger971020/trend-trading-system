@@ -2144,6 +2144,21 @@ def _urlopen_dual(req, timeout: int = 10):
         return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _gh_bin() -> str:
+    """定位 gh 可执行文件。
+
+    cron/launchd 的 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，Homebrew 的
+    /opt/homebrew/bin 不在其中 —— 直接 subprocess.run(["gh", ...]) 会
+    FileNotFoundError，然后被吞成「跳过等待」。Docker 里也没有 gh，所以
+    找不到时返回空串，调用方自行退化。
+    """
+    import shutil
+    for cand in (shutil.which("gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"):
+        if cand and os.path.exists(cand):
+            return cand
+    return ""
+
+
 def _wait_for_pages_deploy(commit_sha: str, timeout_s: int = 600, poll_s: int = 15) -> bool:
     """等待 GitHub Pages Actions 部署完成（2026-08-06: 部署成功后再推 Telegram，保证链接可用）。
 
@@ -2165,11 +2180,13 @@ def _wait_for_pages_deploy(commit_sha: str, timeout_s: int = 600, poll_s: int = 
     # 不能再从 URL 里抠 token，改用 `gh auth token`；仍兼容旧的 embed 形式。
     token = m.group(2) if m else ""
     if not token:
-        try:
-            token = subprocess.run(["gh", "auth", "token"], capture_output=True,
-                                   text=True, timeout=10).stdout.strip()
-        except Exception:  # noqa: BLE001
-            token = ""
+        _gh = _gh_bin()
+        if _gh:
+            try:
+                token = subprocess.run([_gh, "auth", "token"], capture_output=True,
+                                       text=True, timeout=10).stdout.strip()
+            except Exception:  # noqa: BLE001
+                token = ""
     if not token:
         print("⚠️ 无 GitHub token，跳过 Pages 部署等待（退化为立即检查链接）",
               file=sys.stderr)
@@ -2496,7 +2513,10 @@ def main():
             try:
                 import subprocess as _sp
                 import time as _t
-                _sp.run(["gh", "workflow", "run", "pages.yml", "--ref", "main"],
+                _gh = _gh_bin()
+                if not _gh:
+                    raise RuntimeError("未找到 gh，跳过重触发")
+                _sp.run([_gh, "workflow", "run", "pages.yml", "--ref", "main"],
                         cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60)
                 print("↻ 链接 404，已重触发 Pages 工作流，等待重试", file=sys.stderr)
                 for _ in range(8):
