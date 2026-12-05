@@ -37,8 +37,10 @@ v6_daily_pipeline.py — V6 日报生产管道
 ─────────────
 """
 
+import json
 import logging
 import os
+import resource
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +63,48 @@ RISK_STATE_CANON = os.path.join(PROJECT_ROOT, "data_storage", "risk_state.json")
 RISK_STATE_DASH = os.path.expanduser("~/projects/hermes-dashboard/risk_state.json")
 QUANT_ACTIVITY_SCRIPT = os.path.expanduser("~/projects/hermes-dashboard/collect_quant_activity.py")
 QUANT_ACTIVITY_JSON = os.path.expanduser("~/projects/hermes-dashboard/cache/quant_activity.json")
+
+# ── 2026-12-05: 子进程峰值内存记录（不改变任何计算逻辑）──────────────
+# macOS: ru_maxrss 单位是字节；Linux: KB。记录的是 RUSAGE_CHILDREN 的高水位，
+# 因此每个 stage 记录的是"截至该 stage 的最大值"，已足够发现异常放大。
+MEM_STATE = os.path.expanduser("~/.hermes/state/v6_memory.json")
+MEM_THRESHOLD_MB = 20 * 1024
+MEM_RECORDS: list[dict] = []
+
+
+def _child_peak_mb() -> float:
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    return ru / (1024 * 1024) if sys.platform == "darwin" else ru / 1024
+
+
+def _mem_mark(stage: str, before_mb: float) -> None:
+    peak = _child_peak_mb()
+    MEM_RECORDS.append({"stage": stage, "peak_mb": round(peak, 1),
+                        "at": datetime.now().isoformat(timespec="seconds")})
+    if peak > before_mb + 1:
+        logger.info("[MEM] %s 子进程峰值 %.0f MB", stage, peak)
+
+
+def _write_mem_state() -> None:
+    if not MEM_RECORDS:
+        return
+    peak = max(r["peak_mb"] for r in MEM_RECORDS)
+    payload = {"ts": datetime.now().isoformat(timespec="seconds"),
+               "peak_mb": peak, "threshold_mb": MEM_THRESHOLD_MB,
+               "exceeded": peak > MEM_THRESHOLD_MB,
+               "records": MEM_RECORDS[-8:]}
+    try:
+        os.makedirs(os.path.dirname(MEM_STATE), exist_ok=True)
+        with open(MEM_STATE, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=1)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[MEM] 状态写入失败: %s", e)
+    if peak > MEM_THRESHOLD_MB:
+        logger.warning("[MEM] ⚠️ 峰值 %.0f MB 超过阈值 %d MB，检查是否有并发重任务",
+                       peak, MEM_THRESHOLD_MB)
+    else:
+        logger.info("[MEM] 峰值 %.0f MB（阈值 %d MB）", peak, MEM_THRESHOLD_MB)
+
 
 os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
 logging.basicConfig(
@@ -208,10 +252,12 @@ def refresh_features():
     if not _v4_freshness():
         logger.info("V4 特征矩阵滞后，先补 V4 (retrain_ml --update)...")
         v4_script = os.path.join(PROJECT_ROOT, "analysis", "retrain_ml.py")
+        _mb = _child_peak_mb()
         r = subprocess.run(
             [sys.executable, v4_script, "--update"],
             cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=1800
         )
+        _mem_mark("retrain_ml_v4", _mb)
         if r.returncode != 0:
             logger.error("V4 刷新失败: %s", r.stderr[-500:])
         else:
@@ -221,10 +267,12 @@ def refresh_features():
     # 2) V5
     logger.info("刷新 V5 特征矩阵...")
     script = os.path.join(PROJECT_ROOT, "integrate_v5_features.py")
+    _mb = _child_peak_mb()
     result = subprocess.run(
         [sys.executable, script, "--update", "--skip-tushare"],
         cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600
     )
+    _mem_mark("integrate_v5", _mb)
     if result.returncode != 0:
         logger.error("V5 刷新失败: %s", result.stderr[-500:])
         return False
@@ -279,10 +327,12 @@ def refresh_models():
 
 def _run_retrain():
     script = os.path.join(SCRIPT_DIR, "v6_weekly_retrain.py")
+    _mb = _child_peak_mb()
     result = subprocess.run(
         [sys.executable, script, "--weeks", "12"],
         cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600
     )
+    _mem_mark("weekly_retrain", _mb)
     return result.returncode == 0
 
 
@@ -462,10 +512,12 @@ def main():
     # 下游报告脚本在推送/部署通道失败时以非零退出（见 v6_daily_report.py 尾部）
     if result.returncode != 0:
         logger.error("日报生成失败 (exit=%d) — 见上方 ERROR 行", result.returncode)
+        _write_mem_state()
         sys.exit(1)
 
     logger.info("═" * 50)
     logger.info("管道完成 — %.0f 秒", time.time() - t0)
+    _write_mem_state()
 
     # 失败时退出码非零（供 cron 检测）
     if warnings:
