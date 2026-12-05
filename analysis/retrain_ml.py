@@ -21,9 +21,24 @@ ML 特征数据集 + 模型重训练 V4 — 增量更新
   python3 analysis/retrain_ml.py --stocks 500 --days 120 --rebuild
 
 ── Changelog ──
+# 2026-08-19 Claude: PWin 伪影修复 — LOOKBACK_BUFFER 60→400 自然日(≈275交易日, 覆盖250日最长回看)
+#               根因: 增量加载窗口(60自然日≈41交易日)<最长特征回看250日 → 长窗口特征
+#               (mom45/60/90/120, ma60/80/90/120/250_dev, rsi_60, vol_surprise) 被写为字面量0
+#               08-06~08-18 特征矩阵全污染 → 三引擎 PWin 同塌(-95%), S1 温度计 PWin 半边失真
+#               ─ 数据修复: 需删污染切片后 retrain_ml --update 重建(见 plan/health-check)
 # 2026-08-05 Claude: 全量池扩池 — load_stock_daily max_stocks=None=全量(移除LIMIT)
 #               build_feature_dataset 按 universe(全量映射) 过滤, 防杂散 ST/退市行入训练
 #               --stocks 默认 None
+# 2026-09-03 Claude: 增量更新流式化 — 消除 ~100GB 峰值根因(3-5 份全量矩阵内存拷贝)。
+#               [A] main() --update 不再 read_parquet 全量载入 → _probe_last_trade_date 只读 trade_date 列
+#               [B] 合并/保存改 _streaming_append_parquet: 逐 row-group 拷贝旧数据 + 追加新日期,
+#                   os.replace 原子替换 → 追加期峰值 <1GB (原 45-70GB)
+#               正确性: 新日期恒>旧日期, 尾部块内按(ts_code,date)排序 → 每股日期序仍递增,
+#                   rolling/groupby 下游不受影响; 全局行序从"按股票排序"变"旧块+新日期尾块"
+#               ⚠️ schema 演进(列集合变化) → 流式追加拒绝, 需 --rebuild 全量重建
+#               ⚠️ --update 现仅返回新日期切片(小); 若组合 --train/--walk-forward(罕见),
+#                   main 内会重载全量缓存再训练
+#               [C] 计算侧(1.33M缓冲×6阶段, ~35GB) 未动, 见 task #3 阶段2
 ─────────────
 """
 
@@ -37,6 +52,10 @@ import time
 
 import pandas as pd
 import numpy as np
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -60,7 +79,9 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("retrain_ml")
 
 CACHE_PATH = os.path.join(DATA_DIR, "feature_matrix_v4.parquet")
-LOOKBACK_BUFFER = 60  # 滚动特征需要的历史缓冲天数
+LOOKBACK_BUFFER = 400  # 滚动特征历史缓冲天数(自然日)。2026-08-19: 60→400 修复 PWin 伪影
+                       # 60自然日≈41交易日 < 最长特征回看250日 → 长窗口特征被 fillna(0) 污染为0
+                       # 400自然日≈275交易日, 覆盖 ma250/rsi_60/vol_surprise 等最长窗口+余量
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -313,23 +334,125 @@ def load_market_index() -> pd.DataFrame:
 # 特征数据集构建（全量）
 # ═══════════════════════════════════════════════════════════════
 
+def _probe_last_trade_date(cache_path: str = CACHE_PATH) -> str | None:
+    """流式探测 parquet 缓存的最新交易日（YYYYMMDD 字符串）。
+
+    只物化 trade_date 单列(~10M 行)，不加载 310 列宽矩阵 —— 消除 --update 常驻 ~14GB 的根因。
+    失败返回 None，调用方回退全量路径。2026-09-03 Claude 新增。
+    """
+    try:
+        tbl = pq.read_table(cache_path, columns=[COL_TRADE_DATE])
+        arr = tbl.column(COL_TRADE_DATE)
+        mx = pc.max(arr)
+        return None if mx is None or mx.as_py() is None else str(mx.as_py())
+    except Exception as e:
+        logger.warning("探测缓存最新日期失败 (%s): %s", cache_path, e)
+        return None
+
+
+def _streaming_append_parquet(cache_path: str, new_dates: pd.DataFrame) -> bool:
+    """流式追加新日期到 parquet 缓存，不整体载入内存。
+
+    逐 row-group 拷贝旧数据 → 尾部追加 new_dates 块 → os.replace 原子替换。
+    追加期峰值 ≈ 单 batch(~30万行) + 单日新行(~5000 行)，<1GB。
+    替代原 read_parquet→concat→sort→to_parquet 的 3-5 份全量内存拷贝(45-70GB)。
+
+    正确性前提: 新日期恒 > 旧日期，new_dates 块内按(ts_code, trade_date)排序
+      → 每股日期序拼接后仍递增，下游 groupby/rolling 不受影响。
+    schema 演进(列集合与源不一致) → 返回 False，调用方应走 --rebuild。
+    2026-09-03 Claude 新增。
+    """
+    tmp_path = cache_path + ".tmp_stream"
+    src = None
+    writer = None
+    try:
+        src = pq.ParquetFile(cache_path)
+        if list(src.schema_arrow.names) != list(new_dates.columns):
+            logger.warning(
+                "schema 不一致: 缓存 %d 列 vs 本次 %d 列。属特征演进，需 --rebuild 全量重建，"
+                "本次跳过追加(原缓存保留)。",
+                len(src.schema_arrow.names), len(new_dates.columns))
+            return False
+        new_dates = new_dates.sort_values([COL_TS_CODE, COL_TRADE_DATE]).reset_index(drop=True)
+        writer = pq.ParquetWriter(tmp_path, src.schema_arrow,
+                                  compression="snappy", version="2.6")
+        for batch in src.iter_batches(batch_size=300_000):
+            writer.write_batch(batch)
+        writer.write_table(pa.Table.from_pandas(new_dates, preserve_index=False))
+        writer.close()
+        writer = None
+        src = None
+        os.replace(tmp_path, cache_path)
+        return True
+    except Exception as e:
+        logger.warning("流式追加失败 (%s): %s", cache_path, e)
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        return False
+    finally:
+        if src is not None:
+            try:
+                src.close()
+            except Exception:
+                pass
+
+
 def build_feature_dataset(
     max_stocks: int | None = None,
     min_days: int = 120,
     existing_df: pd.DataFrame | None = None,
+    cache_path: str | None = None,
 ) -> pd.DataFrame:
     """构建/增量更新特征数据集。
 
     Args:
         max_stocks: 最多股票数；None=全量（全量池扩池 2026-08-05）
-        existing_df: 已有缓存数据集。若提供，只追加新日期。
+        existing_df: 已有缓存数据集。若提供，只追加新日期。（旧路径：整体读入内存）
+        cache_path: 缓存文件路径。若文件存在 → 流式增量（只探测日期列 + 逐块追加），
+                    内存有界；返回值为新日期切片而非全量矩阵。（2026-09-03 主路径）
     """
     mapping = load_stock_industry_mapping()
     universe = set(mapping.keys())
     logger.info("行业映射: %d 条（全量池 universe 过滤）", len(universe))
 
     # ── 确定增量范围 ──
-    if existing_df is not None and not existing_df.empty:
+    # 增量两形态：cache_path(流式，主路径，内存有界) 或 existing_df(旧路径，整体读入)
+    append_stream = False
+    last_date = None
+    if cache_path is not None and os.path.exists(cache_path):
+        last_date = _probe_last_trade_date(cache_path)
+        if last_date is not None:
+            append_stream = True
+            logger.info("当前数据集最后日期: %s，增量追加 > %s (流式)", last_date, last_date)
+            # 2026-12-05: 先判空再算 —— 原实现会把整个 400 天窗口(~137 万行 × 366 列,
+            # 峰值约 12GB)算完，最后才 new_dates.empty 判空。周末/节假日/重复运行时
+            # 白跑 5-10 分钟且吃满内存。这里先用 stock_daily 的 MAX 日期短路。
+            _db_max = None
+            try:
+                _c = sqlite3.connect(DB_PATH)
+                _db_max = _c.execute("SELECT MAX(trade_date) FROM stock_daily").fetchone()[0]
+                _c.close()
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("探测 stock_daily 最新日期失败: %s", _e)
+            if _db_max and last_date and str(_db_max) <= str(last_date):
+                logger.info("stock_daily 最新 %s ≤ 缓存 %s，无新日期，跳过特征计算",
+                            _db_max, last_date)
+                return pd.DataFrame()
+            # 滚动特征需要历史缓冲，多取 LOOKBACK_BUFFER 天
+            since = _date_add(last_date, -LOOKBACK_BUFFER)
+            stock_df = load_stock_daily(max_stocks, min_days, since_date=since, universe=universe)
+        else:
+            # 探测失败(文件异常) → 回退全量路径
+            stock_df = load_stock_daily(max_stocks, min_days, universe=universe)
+    elif existing_df is not None and not existing_df.empty:
         last_date = existing_df[COL_TRADE_DATE].max()
         logger.info("当前数据集最后日期: %s，增量追加 > %s", last_date, last_date)
 
@@ -378,8 +501,28 @@ def build_feature_dataset(
     t1 = time.time()
     logger.info("特征矩阵: %d 行 × %d 列 (%.1f 秒)", len(new_features), len(new_features.columns), t1 - t0)
 
-    # ── 增量合并 ──
-    if existing_df is not None and not existing_df.empty:
+    # ── 增量合并 / 保存 ──
+    if append_stream:
+        # 流式增量：只保留新日期，逐块追加到缓存文件（不整体载入、不重排全量）
+        assert last_date is not None and cache_path is not None
+        new_dates = new_features[new_features[COL_TRADE_DATE] > last_date]
+        if new_dates.empty:
+            logger.info("无新数据，数据集已是最新 (%s)", last_date)
+            return new_dates
+
+        logger.info("新特征: %d 行 (%s ~ %s)",
+                     len(new_dates), new_dates[COL_TRADE_DATE].min(), new_dates[COL_TRADE_DATE].max())
+
+        if _streaming_append_parquet(cache_path, new_dates):
+            size_mb = os.path.getsize(cache_path) / 1e6
+            logger.info("数据集已保存(流式追加): %s (%.1f MB, 新日期 %s ~ %s)",
+                         cache_path, size_mb,
+                         new_dates[COL_TRADE_DATE].min(), new_dates[COL_TRADE_DATE].max())
+        else:
+            logger.error("流式追加失败：保留原缓存 %s，建议 --rebuild 全量重建", cache_path)
+        return new_dates
+    elif existing_df is not None and not existing_df.empty:
+        # 旧路径（整体读入）：保留旧数据 + 新日期
         last_date = existing_df[COL_TRADE_DATE].max()
 
         # 只保留新日期（过滤缓冲前置天数）
@@ -395,20 +538,33 @@ def build_feature_dataset(
         old_data = existing_df[existing_df[COL_TRADE_DATE] <= last_date]
         feature_df = pd.concat([old_data, new_dates], ignore_index=True)
         feature_df = feature_df.sort_values([COL_TS_CODE, COL_TRADE_DATE]).reset_index(drop=True)
+
+        # ── 保存缓存 ──
+        try:
+            feature_df.to_parquet(CACHE_PATH, index=False)
+            size_mb = os.path.getsize(CACHE_PATH) / 1e6
+            logger.info("数据集已保存: %s (%.1f MB, %d 行, %s ~ %s)",
+                         CACHE_PATH, size_mb, len(feature_df),
+                         feature_df[COL_TRADE_DATE].min(), feature_df[COL_TRADE_DATE].max())
+        except Exception as e:
+            logger.warning("保存失败: %s", e)
+
+        return feature_df
     else:
+        # 全量重建
         feature_df = new_features
 
-    # ── 保存缓存 ──
-    try:
-        feature_df.to_parquet(CACHE_PATH, index=False)
-        size_mb = os.path.getsize(CACHE_PATH) / 1e6
-        logger.info("数据集已保存: %s (%.1f MB, %d 行, %s ~ %s)",
-                     CACHE_PATH, size_mb, len(feature_df),
-                     feature_df[COL_TRADE_DATE].min(), feature_df[COL_TRADE_DATE].max())
-    except Exception as e:
-        logger.warning("保存失败: %s", e)
+        # ── 保存缓存 ──
+        try:
+            feature_df.to_parquet(CACHE_PATH, index=False)
+            size_mb = os.path.getsize(CACHE_PATH) / 1e6
+            logger.info("数据集已保存: %s (%.1f MB, %d 行, %s ~ %s)",
+                         CACHE_PATH, size_mb, len(feature_df),
+                         feature_df[COL_TRADE_DATE].min(), feature_df[COL_TRADE_DATE].max())
+        except Exception as e:
+            logger.warning("保存失败: %s", e)
 
-    return feature_df
+        return feature_df
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -623,13 +779,17 @@ def main():
     feature_df = None
 
     if args.update:
-        # 增量更新：加载现有缓存，追加新日期
+        # 增量更新（流式，不整体载入缓存 — 2026-09-03 内存修复）
         if os.path.exists(CACHE_PATH):
-            logger.info("增量更新模式")
-            existing = pd.read_parquet(CACHE_PATH)
+            logger.info("增量更新模式（流式追加）")
             feature_df = build_feature_dataset(
-                max_stocks=args.stocks, min_days=args.days, existing_df=existing
+                max_stocks=args.stocks, min_days=args.days, cache_path=CACHE_PATH
             )
+            # 流式增量只返回新日期切片；若组合训练(--update --train/--walk-forward, 罕见)
+            # 需重载全量缓存，防止用单日切片训练。2026-09-03 Claude。
+            if args.train or args.walk_forward:
+                logger.info("检测到 --update 与训练组合，重载全量缓存以训练")
+                feature_df = load_feature_dataset()
         else:
             logger.warning("缓存不存在 (%s)，转为全量重建", CACHE_PATH)
             feature_df = build_feature_dataset(max_stocks=args.stocks, min_days=args.days)
