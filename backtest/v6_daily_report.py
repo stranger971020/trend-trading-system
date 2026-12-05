@@ -2104,18 +2104,21 @@ def _redact(s: str) -> str:
     return s
 
 
-def _url_ok(url: str, timeout_s: int = 15, attempts: int = 5) -> bool:
+def _url_ok(url: str, timeout_s: int = 15, attempts: int = 6) -> bool:
     """完整报告链接是否真的可访问（HTTP 200）。
 
     2026-12-02: ① 先直连（不继承代理 env），再退回默认 opener —— 本地代理抖动
-    会让 GitHub Pages 链接检查假阴性；② 5 次退避（5s），给 Pages 传播留时间；
+    会让 GitHub Pages 链接检查假阴性；② 退避重试，给 Pages 传播留时间；
     ③ 失败时打印最后一次错误，便于日志定位。
+    2026-12-05: ④ 每次尝试带 ?_=<ts> 绕过 CDN 对 404 的缓存（Pages 刚发布时
+    常命中缓存里的旧 404，纯重试无效）；⑤ 尝试次数 5 → 6（约 30s 窗口）。
     """
     import time as _time
     import urllib.request
     last = None
     for i in range(attempts):
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        bust = f"{url}{'&' if '?' in url else '?'}_={int(_time.time() * 1000)}"
+        req = urllib.request.Request(bust, headers={"User-Agent": "Mozilla/5.0"})
         for opener in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
                        urllib.request.build_opener()):
             try:
@@ -2156,10 +2159,21 @@ def _wait_for_pages_deploy(commit_sha: str, timeout_s: int = 600, poll_s: int = 
     remote = subprocess.run(["git", "config", "remote.origin.url"],
                             capture_output=True, text=True).stdout.strip()
     m = _re.search(r"https://([^:]+):([^@]+)@github.com/(.+)", remote)
-    if not m:
-        return True  # 无 token，跳过等待（退化为立即推）
-    token = m.group(2)
-    repo = m.group(3).replace(".git", "")
+    repo = (m.group(3) if m else
+            _re.sub(r"^.*github\.com[:/]", "", remote)).replace(".git", "")
+    # 2026-12-05: 凭据已从 remote URL 移除（改 gh credential helper），
+    # 不能再从 URL 里抠 token，改用 `gh auth token`；仍兼容旧的 embed 形式。
+    token = m.group(2) if m else ""
+    if not token:
+        try:
+            token = subprocess.run(["gh", "auth", "token"], capture_output=True,
+                                   text=True, timeout=10).stdout.strip()
+        except Exception:  # noqa: BLE001
+            token = ""
+    if not token:
+        print("⚠️ 无 GitHub token，跳过 Pages 部署等待（退化为立即检查链接）",
+              file=sys.stderr)
+        return True
     deadline = _time.time() + timeout_s
     while _time.time() < deadline:
         try:
@@ -2476,6 +2490,25 @@ def main():
         # 2026-12-02: 链接不可达时不再整条跳过（会丢日报）；降级发正文、不带链接，
         # 既避免 404 链接事故，也保证交易决策送达。
         _link_ok = _url_ok(link_url)
+        if not _link_ok and deployed_sha:
+            # 2026-12-05: Pages 部署 job 自身失败时（actions API 抖动、artifact 缺失），
+            # 本地重触发一次工作流再等 120s；仍失败才降级为无链接推送。
+            try:
+                import subprocess as _sp
+                import time as _t
+                _sp.run(["gh", "workflow", "run", "pages.yml", "--ref", "main"],
+                        cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60)
+                print("↻ 链接 404，已重触发 Pages 工作流，等待重试", file=sys.stderr)
+                for _ in range(8):
+                    _t.sleep(15)
+                    if _url_ok(link_url, attempts=1):
+                        _link_ok = True
+                        print("✅ 重触发后链接已可访问", file=sys.stderr)
+                        break
+                else:
+                    print("⚠️ 重触发后链接仍不可达", file=sys.stderr)
+            except Exception as _e:  # noqa: BLE001
+                print(f"⚠️ 重触发 Pages 失败: {_redact(str(_e))}", file=sys.stderr)
         link_broken = not _link_ok
         if link_broken:
             print(f"⚠️ 完整报告链接不可访问（{link_url}）— 降级发送正文（不带链接）",
