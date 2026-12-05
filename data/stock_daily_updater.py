@@ -6,6 +6,11 @@ from __future__ import annotations
 - 存储到 SQLite (sw_index_data.db → stock_daily)
 
 ── Changelog ──
+# 2026-12-05 Claude: 抓取改为「按交易日批量」 — pro.daily(trade_date=D) 一次拿全市场
+#   (~5578 行 / 1MB DataFrame / 0.3s)，替代逐股 4999 次 HTTP（25-45 分钟，代理一抖
+#   就退化到数小时）。批量后仅对「仍落后」的个股逐股补（停牌/复牌/长期缺口）。
+#   缺口 > BULK_MAX_MISSING_DAYS(30) 时仍走逐股，保留首次全量能力。
+#   可用 STOCK_BULK_FETCH=0 关闭批量路径回退旧行为。
 # 2026-08-05 Claude: 全量池扩池 — fetch_all_stocks 新增 list_dates 参数
 #               新股票按上市日回填(点时间点), 避免拉上市前空数据
 ─────────────
@@ -285,6 +290,71 @@ def update_stocks_for_industries(
     return result
 
 
+BULK_MAX_MISSING_DAYS = 30   # 缺口超过这个天数走逐股（首次全量/长期断档）
+BULK_COLS = ["ts_code", "trade_date", "open", "high", "low",
+             "close", "pre_close", "pct_chg", "vol", "amount"]
+
+
+def _trading_days_between(start_date: str, end_date: str) -> list[str]:
+    """交易日历（Tushare trade_cal, 1 次调用）。失败时退回工作日近似。"""
+    if start_date > end_date:
+        return []
+    try:
+        pro = ts.pro_api(TUSHARE_TOKEN)
+        cal = pro.trade_cal(exchange="SSE", start_date=start_date,
+                            end_date=end_date, is_open="1")
+        if cal is not None and not cal.empty:
+            return sorted(cal["cal_date"].astype(str).tolist())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("trade_cal 获取失败，退回工作日近似: %s", e)
+    out, d = [], datetime.strptime(start_date, "%Y%m%d")
+    end = datetime.strptime(end_date, "%Y%m%d")
+    while d <= end:
+        if d.weekday() < 5:
+            out.append(d.strftime("%Y%m%d"))
+        d += timedelta(days=1)
+    return out
+
+
+def _bulk_fetch_by_date(conn: sqlite3.Connection, dates: list[str],
+                        universe: set[str]) -> int:
+    """按交易日批量抓全市场（每交易日 1 次请求，约 5578 行 / 数 MB）。
+
+    2026-12-05: 替代原来的逐股循环。逐股需要 ~5000 次 HTTP（每笔还要 sleep +
+    重试），代理一抖就退化成几小时；按 trade_date 一次拿全市场，时间从
+    25-45 分钟降到数秒，内存只多一个 5MB 的 DataFrame。
+    """
+    if not dates:
+        return 0
+    pro = ts.pro_api(TUSHARE_TOKEN)
+    total = 0
+    for d in dates:
+        df = None
+        for attempt in range(1, API_RETRY_COUNT + 1):
+            try:
+                df = pro.daily(trade_date=d)
+                break
+            except Exception as e:  # noqa: BLE001
+                logger.warning("批量 %s 第 %d/%d 次失败: %s", d, attempt, API_RETRY_COUNT, e)
+                if attempt < API_RETRY_COUNT:
+                    time.sleep(API_RETRY_DELAY)
+        if df is None or df.empty:
+            logger.warning("批量 %s 无数据（非交易日或源未发布）", d)
+            continue
+        df = df[df["ts_code"].isin(universe)]
+        rows = [(str(r.trade_date), r.ts_code, r.open, r.high, r.low, r.close,
+                 r.pre_close, r.pct_chg, r.vol, r.amount)
+                for r in df.itertuples(index=False)]
+        conn.executemany(
+            "INSERT OR IGNORE INTO stock_daily "
+            "(trade_date, ts_code, open, high, low, close, pre_close, pct_chg, vol, amount) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+        total += len(rows)
+        logger.info("批量 %s: %d 行（全市场 %d，过滤前）", d, len(rows), len(df))
+    return total
+
+
 def fetch_all_stocks(
     db_path: str,
     stock_codes: list[str],
@@ -305,8 +375,33 @@ def fetch_all_stocks(
     total_new_rows = 0
     updated_stocks = 0
 
+    # ── 2026-12-05: 批量路径 ──────────────────────────────────────────
+    # 全市场按交易日一次抓取；只有「批量后仍落后」的个股（停牌/新股）才逐股补。
+    bulk_used = False
+    _latest = conn.execute("SELECT MAX(trade_date) FROM stock_daily").fetchone()[0]
+    if _latest and _latest < end_date and not os.environ.get("STOCK_BULK_FETCH") == "0":
+        start_dt = datetime.strptime(_latest, "%Y%m%d") + timedelta(days=1)
+        missing = _trading_days_between(start_dt.strftime("%Y%m%d"), end_date)
+        if not missing:
+            # 已是最新：直接复用批量路径的跳过逻辑，避免对 4999 只逐个发空请求
+            bulk_used = True
+            logger.info("无待补交易日（最新 %s）", _latest)
+        elif len(missing) <= BULK_MAX_MISSING_DAYS:
+            universe = set(stock_codes)
+            total_new_rows += _bulk_fetch_by_date(conn, missing, universe)
+            bulk_used = True
+            logger.info("批量补齐 %d 个交易日，+%d 条", len(missing), total_new_rows)
+        elif len(missing) > BULK_MAX_MISSING_DAYS:
+            logger.warning("缺口 %d 个交易日 > %d，退回逐股全量",
+                           len(missing), BULK_MAX_MISSING_DAYS)
+
+    # 批量后仍落后的个股（停牌未补、新股无历史）
+    _filled = conn.execute("SELECT MAX(trade_date) FROM stock_daily").fetchone()[0] or _latest
+
     for idx, ts_code in enumerate(stock_codes):
         existing = _get_existing_dates(conn, ts_code)
+        if bulk_used and existing and max(existing) >= (_filled or ""):
+            continue   # 批量路径已覆盖到最新交易日
         if existing:
             latest = max(existing)
             start_dt = datetime.strptime(latest, "%Y%m%d") + timedelta(days=1)
